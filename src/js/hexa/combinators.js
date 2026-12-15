@@ -3,7 +3,7 @@
 import { ABSENT, DEFAULT_DELAY, Failure, Gap, Issue, Ledger, Profile, Runtime, clone, entityName, failureData, freeze, jsonEqual, member, memberName, namespace, register, retryable, validateData, validateMemberNames } from "./core.js";
 import { LedgerRead, Parallel, Report } from "./instructions.js";
 import { matches } from "./selector.js";
-import { Slot, capture, captureKey, captureState, check, compileShape, definiteReferences, errors, mergeCaptures, references, validateShape } from "./shape.js";
+import { Any, Slot, capture, captureKey, captureState, check, compileShape, definiteReferences, either, errors, mergeCaptures, references, validateShape } from "./shape.js";
 import { ENV_STRANDS, STAGES, asStage, bindStage, createStage } from "./stage.js";
 import { compileTemplate, expand, outputShape, validateTemplateReferences } from "./template.js";
 import { Location, Origin } from "./vocabulary.js";
@@ -113,7 +113,10 @@ export function stages(declare) {
 	const declarations = declare(references), members = {};
 	validateMemberNames(Object.keys(declarations));
 	for (const [key, value] of Object.entries(declarations)) members[key] = bindStage(value, key);
-	for (const key of requested.keys()) if (!Object.hasOwn(members, key)) throw new Failure(Failure.Defect, Runtime.MemberUnknown);
+	for (const [key, reference] of requested) {
+		if (!Object.hasOwn(members, key)) throw new Failure(Failure.Defect, Runtime.MemberUnknown);
+		STAGES.get(reference).contracts = { input: members[key], output: members[key] };
+	}
 	resolved = namespace("stages", members);
 	return resolved;
 }
@@ -131,7 +134,7 @@ export function pipe(...sources) {
 		let value = yield* sources[0](env, ...inputs);
 		for (const source of sources.slice(1)) value = yield* source(env, value);
 		return value;
-	}, "pipe", { input: STAGES.get(sources[0]).input, output: STAGES.get(sources.at(-1)).output });
+	}, "pipe", { input: sources[0], output: sources.at(-1) });
 }
 
 /** Check a fixed or environment-derived `shape` without changing the value. */
@@ -218,14 +221,14 @@ export function choose(...branches) {
 	return createStage(function* (env, value) {
 		for (const branch of branches) if (branch.shape === null || !errors(value, branch.shape).length) return yield* branch.stage(env, value);
 		throw new Failure(Failure.Shape, Issue.Mismatch);
-	}, "choose");
+	}, "choose", { input: branches.at(-1).shape === null ? Any : either(...branches.map(branch => branch.shape)) });
 }
 /** Apply `policy` to recoverable failures from `source`. */
 export function recover(source, policy, options = {}) {
 	validateOptions(options);
 	if (policy === Policy.Drop) throw new TypeError("Drop requires each or parallel");
 	source = asStage(source);
-	return createStage(function* (env, ...inputs) { return yield* applyPolicy(env, source, inputs, policy, options); }, "recover", { input: STAGES.get(source).input, output: STAGES.get(source).output });
+	return createStage(function* (env, ...inputs) { return yield* applyPolicy(env, source, inputs, policy, options); }, "recover", { input: source, output: source });
 }
 /** Return `source`'s value together with the ledger entries it reported. */
 export function collect(source) {
@@ -236,7 +239,7 @@ export function collect(source) {
 		const after = yield new LedgerRead();
 		// Ledger entries are deduplicated; compare values rather than snapshot identity.
 		return { value, ledger: after.filter(entry => !before.some(previous => jsonEqual(previous, entry))) };
-	}, "collect", { input: STAGES.get(source).input });
+	}, "collect", { input: source });
 }
 /** Run `source` on a detached copy and pass the input through. */
 export function tap(source) {
@@ -270,6 +273,7 @@ export function admit(...rules) {
 /** Fail if `measure(value)` exceeds the policy budget at `key`. */
 export function bound(key, measure) {
 	return createStage(function* (env, value) {
+		if (!Object.hasOwn(env.policy, key) || !Number.isFinite(env.policy[key])) throw new Failure(Failure.Defect, Issue.Mismatch);
 		if (measure(value) > env.policy[key]) throw new Failure(Failure.Budget, Issue.Constraint);
 		return yield value;
 	}, "bound");
@@ -294,7 +298,7 @@ export function retry(source, { attempts, delay } = {}) {
 				}
 			}
 		} finally { [strand.retryDepth, strand.attempt] = previous; }
-	}, "retry", { input: STAGES.get(source).input, output: STAGES.get(source).output });
+	}, "retry", { input: source, output: source });
 }
 /** Admit caller data as a request under the host's permitted `format`. */
 export function validate(format) {
@@ -342,7 +346,7 @@ export function always(source, cleanup) {
 		catch (error) { if (!failure) throw error; failure.cleanup = error; }
 		if (failure) throw failure;
 		return value;
-	}, "always", { input: STAGES.get(source).input, output: STAGES.get(source).output });
+	}, "always", { input: source, output: source });
 }
 
 // EOF

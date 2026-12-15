@@ -120,7 +120,7 @@ class Captures(dict):
 		self.evidence = {}
 		self.failed = {}
 		self.losses = []
-		self.gathered = set()
+		self.gathered = {}
 
 	def copy(self):
 		result = Captures()
@@ -128,7 +128,7 @@ class Captures(dict):
 		result.evidence = deepcopy(self.evidence)
 		result.failed = dict(self.failed)
 		result.losses = list(self.losses)
-		result.gathered = set(self.gathered)
+		result.gathered = deepcopy(self.gathered)
 		return result
 
 	def replace(self, other):
@@ -402,12 +402,11 @@ def definiteReferences(shape):
 
 
 def gatherReferences(shape):
-	if shape.kind == "gather":
-		return {shape.args[0].args[0]}
-	result = set()
+	if shape.kind == "gather" or (shape.kind == "rest" and isCollectionSlot(shape.args[0])):
+		yield shape.args[0].args[0]
+		return
 	for child in children(shape):
-		result.update(gatherReferences(child))
-	return result
+		yield from gatherReferences(child)
 
 
 def validateShape(shape, inList=False, gathers=None, allowRest=False, itemMode=False):
@@ -453,24 +452,17 @@ def mergeCaptures(target, source):
 	return target
 
 
-def startGather(captures, key):
-	"""Reset collection slot `key` to an empty capture with empty evidence."""
-	captures[key] = []
-	captures.gathered.add(key)
-	captures.evidence[key] = {"raw": [], "location": [], "codec": []}
-
-
 def addIssue(issues, code, path, **extra):
 	issues.append({"code": code, "path": list(path), **extra})
 
 
 def bindCapture(captures, key, value, raw, path, issues, codec=None, gathering=False):
-	if gathering and key in captures.failed:
+	if gathering and (key in captures.failed or captures.gathered[key] is None):
 		return
 	value = normalise(value)
 	if gathering:
-		captures.setdefault(key, []).append(value)
-		entry = captures.evidence.setdefault(key, {"raw": [], "location": [], "codec": []})
+		items, entry = captures.gathered[key]
+		items.append(value)
 		entry["raw"].append(deepcopy(raw))
 		entry["location"].append(pointer(path))
 		entry["codec"].append(codec.name if codec else None)
@@ -524,16 +516,32 @@ def gatherItem(shape):
 	return Shape("gather", (shape,)) if isCollectionSlot(shape) else shape
 
 
+def matchItems(value, child, captures, issues, path, start, stop):
+	"""Join only complete collections, accumulating nested lists and rests in one buffer."""
+	opened = [key for key in gatherReferences(child) if key not in captures.gathered]
+	for key in opened:
+		captures.gathered[key] = ([], {"raw": [], "location": [], "codec": []})
+	before = len(issues)
+	for index in range(start, stop):
+		matchShape(value[index], child, captures, issues, (*path, index))
+	complete = len(issues) == before
+	for key in opened:
+		pending = captures.gathered.pop(key)
+		if not complete or pending is None or key in captures.failed:
+			continue
+		items, entry = pending
+		if key not in captures:
+			captures[key], captures.evidence[key] = items, entry
+		elif not jsonEqual(captures[key], items):
+			addIssue(issues, Issue.CaptureConflict, path)
+
+
 def matchList(value, shape, captures, issues, path, gathering):
 	if type(value) is not list:
 		addIssue(issues, Issue.Mismatch, path)
 		return
 	child = gatherItem(shape.args[0]) if shape.kind == "rest" else shape.args[0]
-	for key in gatherReferences(child):
-		if key not in captures.gathered:
-			startGather(captures, key)
-	for index, item in enumerate(value):
-		matchShape(item, child, captures, issues, (*path, index))
+	matchItems(value, child, captures, issues, path, 0, len(value))
 
 
 def matchTuple(value, shape, captures, issues, path, gathering):
@@ -549,10 +557,7 @@ def matchTuple(value, shape, captures, issues, path, gathering):
 		if index == restIndex:
 			# Match each rest item at its original tuple index, including evidence.
 			itemShape = gatherItem(child.args[0])
-			for key in gatherReferences(itemShape):
-				startGather(captures, key)
-			for offset in range(index, len(value) - (len(args) - index - 1)):
-				matchShape(value[offset], itemShape, captures, issues, (*path, offset))
+			matchItems(value, itemShape, captures, issues, path, index, len(value) - (len(args) - index - 1))
 		else:
 			position = index if restIndex is None or index < restIndex else len(value) - len(args) + index
 			matchShape(value[position], child, captures, issues, (*path, position))
@@ -606,10 +611,11 @@ def matchTolerant(value, shape, captures, issues, path, gathering):
 		captures.replace(trial)
 		return
 	for key in references(shape.args[0]):
-		if key not in captures or key in captures.gathered:
+		if key in captures.gathered:
+			# Discard the entire pending gather without losing a prior whole-list capture.
+			captures.gathered[key] = None
+		if key not in captures:
 			captures.failed[key] = reason
-			captures.pop(key, None)
-			captures.evidence.pop(key, None)
 			captures.losses = [loss for loss in captures.losses if loss["target"] != getattr(key, "name", key)]
 
 
@@ -806,7 +812,8 @@ def pattern(source: str, *, registry: dict | None = None) -> Shape:
 			raise ValueError("invalid pattern")
 		pieces.append(re.escape(literal))
 		name, separator, formatName = found.group(1).partition(":")
-		if not NAME_RE.fullmatch(name):
+		# A registered codec instance may contain a colon in a literal argument.
+		if not NAME_RE.fullmatch(name) or (separator and (not formatName or (":" in formatName and formatName not in catalog))):
 			raise ValueError("invalid capture name")
 		key = catalog.get(name) if "." in name or name in ("Location", "Origin") else name
 		if not isinstance(key, (str, Slot)):

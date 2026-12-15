@@ -8,7 +8,7 @@ GIT_BRANCH ?= main
 
 .PHONY: test test-py test-js test-all test-release release
 
-test: test-py
+test: test-all
 
 test-py:
 	$(PYTEST) -q

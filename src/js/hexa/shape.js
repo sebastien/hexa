@@ -90,7 +90,7 @@ export function captureKey(value) {
 
 /** Keep metadata outside the user-visible string and slot capture keys. */
 export function captureState(captures) {
-	if (!CAPTURES.has(captures)) CAPTURES.set(captures, { evidence: new Map(), failed: new Map(), losses: [], gathered: new Set() });
+	if (!CAPTURES.has(captures)) CAPTURES.set(captures, { evidence: new Map(), failed: new Map(), losses: [], gathered: new Map() });
 	return CAPTURES.get(captures);
 }
 
@@ -100,7 +100,8 @@ export function copyCaptures(captures) {
 	for (const key of Reflect.ownKeys(captures)) result[key] = clone(captures[key]);
 	CAPTURES.set(result, {
 		evidence: new Map([...state.evidence].map(([key, value]) => [key, clone(value)])),
-		failed: new Map(state.failed), losses: state.losses.map(clone), gathered: new Set(state.gathered),
+		failed: new Map(state.failed), losses: state.losses.map(clone),
+		gathered: new Map([...state.gathered].map(([key, value]) => [key, clone(value)])),
 	});
 	return result;
 }
@@ -258,15 +259,8 @@ export function mergeCaptures(target, source) {
 	return target;
 }
 
-function startGather(captures, slot) {
-	const key = captureKey(slot);
-	captures[key] = [];
-	captureState(captures).gathered.add(key);
-	captureState(captures).evidence.set(key, { raw: [], location: [], codec: [] });
-}
-
 function gatherReferences(shape) {
-	if (shape.kind === "gather") return [shape.args[0].args[0]];
+	if (shape.kind === "gather" || shape.kind === "rest" && isCollectionSlot(shape.args[0])) return [shape.args[0].args[0]];
 	return children(shape).flatMap(gatherReferences);
 }
 
@@ -281,12 +275,11 @@ function addIssue(issues, code, path, extra = {}) {
 function bindCapture(captures, slot, value, raw, path, issues, codec, gathering) {
 	const key = captureKey(slot);
 	const state = captureState(captures);
-	if (gathering && state.failed.has(key)) return;
+	if (gathering && (state.failed.has(key) || state.gathered.get(key) === null)) return;
 	value = normalise(value);
 	if (gathering) {
-		if (!Object.hasOwn(captures, key)) startGather(captures, slot);
-		captures[key].push(clone(value));
-		const entry = state.evidence.get(key);
+		const { items, entry } = state.gathered.get(key);
+		items.push(clone(value));
 		entry.raw.push(clone(raw));
 		entry.location.push(pointer(path));
 		entry.codec.push(codec?.name ?? null);
@@ -323,12 +316,30 @@ function matchStruct(value, shape, captures, issues, path, gathering) {
 	if (kind === "struct") for (const key of Object.keys(value)) if (!args.some(item => item[0] === key)) addIssue(issues, Issue.Unexpected, [...path, key]);
 }
 
-function matchList(value, shape, captures, issues, path, gathering) {
+/** Join only complete collections, accumulating nested lists and rests in one buffer. */
+function matchItems(value, child, captures, issues, path, start, stop) {
 	const state = captureState(captures);
+	const opened = gatherReferences(child).map(captureKey).filter(key => !state.gathered.has(key));
+	for (const key of opened) state.gathered.set(key, { items: [], entry: { raw: [], location: [], codec: [] } });
+	const before = issues.length;
+	for (let index = start; index < stop; index++) matchShape(value[index], child, captures, issues, [...path, index]);
+	const complete = issues.length === before;
+	for (const key of opened) {
+		const pending = state.gathered.get(key);
+		state.gathered.delete(key);
+		if (!complete || pending === null || state.failed.has(key)) continue;
+		const { items, entry } = pending;
+		if (!Object.hasOwn(captures, key)) {
+			captures[key] = items;
+			state.evidence.set(key, entry);
+		} else if (!jsonEqual(captures[key], items)) addIssue(issues, Issue.CaptureConflict, path);
+	}
+}
+
+function matchList(value, shape, captures, issues, path, gathering) {
 	if (!typeMatches(value, "List")) { addIssue(issues, Issue.Mismatch, path); return; }
 	const child = shape.kind === "rest" ? gatherItem(shape.args[0]) : shape.args[0];
-	for (const slot of gatherReferences(child)) if (!state.gathered.has(captureKey(slot))) startGather(captures, slot);
-	value.forEach((item, index) => matchShape(item, child, captures, issues, [...path, index]));
+	matchItems(value, child, captures, issues, path, 0, value.length);
 }
 
 function matchTuple(value, shape, captures, issues, path, gathering) {
@@ -338,8 +349,7 @@ function matchTuple(value, shape, captures, issues, path, gathering) {
 	args.forEach((child, index) => {
 		if (index === restIndex) {
 			const item = gatherItem(child.args[0]);
-			for (const slot of gatherReferences(item)) startGather(captures, slot);
-			for (let offset = index; offset < value.length - (args.length - index - 1); offset++) matchShape(value[offset], item, captures, issues, [...path, offset]);
+			matchItems(value, item, captures, issues, path, index, value.length - (args.length - index - 1));
 		} else {
 			const position = restIndex < 0 || index < restIndex ? index : value.length - args.length + index;
 			matchShape(value[position], child, captures, issues, [...path, position]);
@@ -383,10 +393,10 @@ function matchTolerant(value, shape, captures, issues, path, gathering) {
 	if (!reason) { replaceCaptures(captures, trial); return; }
 	for (const slot of references(shape.args[0])) {
 		const key = captureKey(slot);
-		if (!Object.hasOwn(captures, key) || state.gathered.has(key)) {
+		// Discard the entire pending gather without losing a prior whole-list capture.
+		if (state.gathered.has(key)) state.gathered.set(key, null);
+		if (!Object.hasOwn(captures, key)) {
 			state.failed.set(key, reason);
-			delete captures[key];
-			state.evidence.delete(key);
 			state.losses = state.losses.filter(loss => loss.target !== (slot.name ?? slot));
 		}
 	}
@@ -550,8 +560,11 @@ export function pattern(source, { registry = REGISTRY } = {}) {
 		const literal = source.slice(offset, found.index);
 		if (/[{}]/.test(literal)) throw new TypeError("invalid pattern");
 		regex += escape(literal);
-		const [name, codecName, extra] = found[1].split(":");
-		if (!NAME_RE.test(name) || extra) throw new TypeError("invalid capture");
+		const separator = found[1].indexOf(":");
+		const name = separator < 0 ? found[1] : found[1].slice(0, separator);
+		const codecName = separator < 0 ? undefined : found[1].slice(separator + 1);
+		// A registered codec instance may contain a colon in a literal argument.
+		if (!NAME_RE.test(name) || codecName === "" || (codecName?.includes(":") && !registry.has(codecName))) throw new TypeError("invalid capture");
 		const key = name.includes(".") || ["Location", "Origin"].includes(name) ? registry.get(name) : name;
 		const codec = codecName ? registry.get(codecName) : undefined;
 		if (!(key instanceof Slot) && typeof key !== "string") throw new Failure(Failure.Contract, Runtime.SlotUnknown);

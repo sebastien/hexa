@@ -1,6 +1,6 @@
 /** Module: hexa.codec — Checked table and parameterized code codecs. */
 
-import { Gap, Issue, NAME_RE, clone, freeze, jsonLiteral, namespace, register, validateData, withReasons } from "./core.js";
+import { Gap, Issue, NAME_RE, clone, freeze, isPlain, jsonLiteral, namespace, register, validateData, withReasons } from "./core.js";
 import { Codec, check, compileShape, errors } from "./shape.js";
 
 // -----------------------------------------------------------------------------
@@ -18,7 +18,8 @@ export function codec(name, { source, canonical, parse, format, map, gaps = map 
 	if ([...gapNames, ...losses].some(key => typeof key !== "string" || !NAME_RE.test(key) || key.includes("."))) throw new TypeError("invalid reason name");
 	const reasons = namespace(name, [...gapNames, ...losses]);
 	if (map !== undefined) {
-		if (parse || format || params || losses.length || Array.isArray(gaps)) throw new TypeError("invalid table codec");
+		if (params && (!isPlain(params) || Object.keys(params).length)) throw new TypeError("invalid table codec");
+		if (parse || format || losses.length || Array.isArray(gaps)) throw new TypeError("invalid table codec");
 		gaps = clone(gaps);
 		const reverse = new Map(), forward = new Map();
 		for (const [key, sources] of Object.entries(map)) {

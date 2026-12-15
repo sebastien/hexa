@@ -29,9 +29,9 @@ from .template import Transform, derive
 __all__ = ["ProfileDefinition", "RequestFormat", "profile", "request", "admitData", "permissionIssues", "Profile"]
 
 # NOTE: Encoded constructor names (`$loose`, ...) by the function that builds them.
-CONSTRUCTORS = {loose: "loose", Tuple: "tuple", rest: "rest", either: "either", refine: "refine", pattern: "pattern",
+NAME_BY_CONSTRUCTOR = {loose: "loose", Tuple: "tuple", rest: "rest", either: "either", refine: "refine", pattern: "pattern",
 	tolerant: "tolerant", gather: "gather", parsed: "parsed", derive: "derive"}
-CONSTRUCTOR_NAMES = {name: function for function, name in CONSTRUCTORS.items()}
+CONSTRUCTOR_BY_NAME = {name: function for function, name in NAME_BY_CONSTRUCTOR.items()}
 BUDGET_KEYS = ("maxDepth", "maxNodes", "maxBytes")
 PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
 
@@ -70,8 +70,8 @@ class ProfileDefinition:
 	def permits(self, value: object) -> bool:
 		"""Tell whether a resolved registered term may be referenced by a caller."""
 		if isinstance(value, Slot):
-			namespace = value.name.rpartition(".")[0]
-			return any(item is value or (isinstance(item, Namespace) and item.name == namespace) for item in self.slots)
+			member = value.name.rpartition(".")[2]
+			return any(item is value or (isinstance(item, Namespace) and item.members.get(member) is value) for item in self.slots)
 		if isinstance(value, Shape):
 			if value.kind == "type":
 				return value in self.types
@@ -234,7 +234,7 @@ def profile(name, *, constructors=(), types=(), shapes=None, slots=(), constrain
 	"""
 	if not NAME_RE.fullmatch(name):
 		raise ValueError("invalid profile name")
-	if any(item not in CONSTRUCTORS for item in constructors):
+	if any(item not in NAME_BY_CONSTRUCTOR for item in constructors):
 		raise TypeError("constructors must be shape constructors")
 	for item in types:
 		if not isinstance(item, Shape) or item.kind != "type":
@@ -265,7 +265,7 @@ def profile(name, *, constructors=(), types=(), shapes=None, slots=(), constrain
 	for key, limit in budgets.items():
 		if key not in BUDGET_KEYS or type(limit) is not int or not 1 <= limit <= LIMITS[key]:
 			raise ValueError("profile budgets must be within the library limits")
-	return register(name, ProfileDefinition(name, tuple(CONSTRUCTORS[item] for item in constructors), tuple(types), tuple(named),
+	return register(name, ProfileDefinition(name, tuple(NAME_BY_CONSTRUCTOR[item] for item in constructors), tuple(types), tuple(named),
 		tuple(slots), tuple(constraints), tuple(derivations), tuple(codecs), tuple(formats), tuple(budgets.items())))
 
 

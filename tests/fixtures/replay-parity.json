@@ -1,0 +1,13 @@
+{
+	"competingFailures": [
+		{"instruction": "join", "strand": "", "ordinal": 1, "keys": ["A", "B"], "failed": "B"},
+		{"strand": "/A", "seq": 0, "operation": "Bad", "arguments": ["A"], "failure": {"kind": "Gap", "code": "Issue.Missing"}},
+		{"strand": "/B", "seq": 0, "operation": "Bad", "arguments": ["B"], "failure": {"kind": "Gap", "code": "Issue.Unexpected"}}
+	],
+	"failedJoin": [
+		{"index": 1, "strand": "/0", "seq": 0, "operation": "Wait", "arguments": [], "attempt": 1, "cancelled": true},
+		{"index": 0, "strand": "/1", "seq": 0, "operation": "Bad", "arguments": [], "attempt": 1, "failure": {"kind": "Gap", "code": "Issue.Missing"}}
+	],
+	"cancellations": [{"cancelled": true}, {"failure": {"kind": "Cancel", "code": "Issue.Mismatch"}}],
+	"invalidOutcomes": [{}, {"cancelled": false}, {"cancelled": 1}, {"cancelled": null}, {"failure": null}, {"result": null, "cancelled": true}]
+}

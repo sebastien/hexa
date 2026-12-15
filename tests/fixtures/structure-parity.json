@@ -24,6 +24,11 @@
 	"captureNames": ["evidence", "failed", "losses", "gathered", "copy", "replace", "constructor", "name", "members", "unknown", "then", "toJSON", "prototype"],
 	"reservedNamespaceMembers": ["name", "members", "unknown", "then", "toJSON", "constructor", "prototype", "__proto__"],
 	"validNamespaceMembers": ["Name", "Members", "Unknown", "Then", "ToJSON", "Constructor", "Prototype"],
+	"paddedExponents": [
+		{"sign": "", "digits": "1", "expected": "10"},
+		{"sign": "-", "digits": "1", "expected": "0.1"},
+		{"sign": "+", "digits": "0", "expected": "1"}
+	],
 	"codecArguments": [
 		{"value": 1, "suffix": "(1)"},
 		{"value": 1.0, "suffix": "(1)"},

@@ -115,16 +115,19 @@ function replayIndex(replay) {
 		let key;
 		if (!isPlain(entry) || typeof entry.strand !== "string") throw new Failure(Failure.Contract, Runtime.ReplayMismatch);
 		if (Object.hasOwn(entry, "instruction")) {
-			const keys = entry.keys;
-			if (entry.instruction !== "race" || !Number.isSafeInteger(entry.ordinal) || entry.ordinal < 0 || !Array.isArray(keys) || !keys.length || new Set(keys).size !== keys.length ||
+			const { keys, instruction } = entry, field = instruction === "race" ? "winner" : "failed";
+			if (!["race", "join"].includes(instruction) || !Number.isSafeInteger(entry.ordinal) || entry.ordinal < 0 || !Array.isArray(keys) || !keys.length || new Set(keys).size !== keys.length ||
 				!(keys.every(key => typeof key === "string" && !key.startsWith("@")) || keys.every((key, index) => key === index)) ||
-				Object.hasOwn(entry, "winner") === Object.hasOwn(entry, "cancelled") ||
-				Object.hasOwn(entry, "winner") && !keys.includes(entry.winner) ||
+				instruction === "join" && (Object.hasOwn(entry, "cancelled") || keys.length < 2) ||
+				Object.hasOwn(entry, field) === Object.hasOwn(entry, "cancelled") ||
+				Object.hasOwn(entry, field) && !keys.includes(entry[field]) ||
 				Object.hasOwn(entry, "cancelled") && entry.cancelled !== true ||
-				Object.keys(entry).some(key => !["index", "instruction", "strand", "ordinal", "keys", "winner", "cancelled"].includes(key))) throw new Failure(Failure.Contract, Runtime.ReplayMismatch);
-			key = JSON.stringify([entry.strand, "race", entry.ordinal]);
+				Object.keys(entry).some(key => !["index", "instruction", "strand", "ordinal", "keys", field, "cancelled"].includes(key))) throw new Failure(Failure.Contract, Runtime.ReplayMismatch);
+			key = JSON.stringify([entry.strand, instruction, entry.ordinal]);
 		} else {
-			if (!Number.isSafeInteger(entry.seq) || entry.seq < 0 || ["result", "failure", "cancelled"].filter(key => Object.hasOwn(entry, key)).length !== 1) throw new Failure(Failure.Contract, Runtime.ReplayMismatch);
+			if (!Number.isSafeInteger(entry.seq) || entry.seq < 0 || ["result", "failure", "cancelled"].filter(key => Object.hasOwn(entry, key)).length !== 1 ||
+				Object.hasOwn(entry, "cancelled") && entry.cancelled !== true ||
+				Object.hasOwn(entry, "failure") && !isPlain(entry.failure)) throw new Failure(Failure.Contract, Runtime.ReplayMismatch);
 			key = JSON.stringify([entry.strand, "effect", entry.seq]);
 		}
 		if (result.has(key)) throw new Failure(Failure.Contract, Runtime.ReplayMismatch);
@@ -173,6 +176,17 @@ class Run {
 		const key = JSON.stringify([strand.id, domain]), index = this.counters.get(key) ?? 0;
 		this.counters.set(key, index + 1);
 		return index;
+	}
+
+	decision(strand, instruction, keys) {
+		const entry = { instruction, strand: strand.id, ordinal: this.next(strand, instruction), keys };
+		if (!this.replay) return [entry, null];
+		const key = JSON.stringify([strand.id, instruction, entry.ordinal]);
+		const recorded = this.replay.get(key);
+		if (!recorded && instruction === "join") return [entry, null];
+		if (!recorded || !jsonEqual(recorded.keys, keys)) throw new Failure(Failure.Defect, Runtime.ReplayMismatch);
+		this.usedReplay.add(key);
+		return [entry, recorded];
 	}
 
 	appendJournal(entry) {
@@ -282,6 +296,15 @@ class Strand {
 		}
 	}
 
+	replayResult(seq, operation, args, attempt) {
+		const key = JSON.stringify([this.id, "effect", seq]), recorded = this.run.replay.get(key);
+		if (!recorded || recorded.operation !== operation || !jsonEqual(recorded.arguments, args) || (recorded.attempt ?? 1) !== attempt) throw new Failure(Failure.Defect, Runtime.ReplayMismatch);
+		this.run.usedReplay.add(key);
+		if (recorded.cancelled) throw cancelFailure();
+		if (Object.hasOwn(recorded, "failure")) throw failureFromData(recorded.failure);
+		return clone(recorded.result);
+	}
+
 	async callOperation(operation, args, attempt) {
 		const signal = this.controller.signal;
 		await this.run.gate.enter(signal);
@@ -302,27 +325,23 @@ class Strand {
 		} finally { this.run.gate.leave(); }
 	}
 
+	validateResult(result) {
+		try { this.run.validate(result); }
+		catch (error) {
+			if (error instanceof Failure && error.kind === Failure.Contract) throw new Failure(Failure.Defect, error.code);
+			throw error;
+		}
+		return normalise(result);
+	}
+
 	async effectOnce(effect, attempt) {
 		const args = normalise(clone(effect.arguments)), seq = this.run.next(this, "effect");
 		this.run.validate(args);
 		const entry = { strand: this.id, seq, operation: effect.operation, arguments: clone(args), attempt };
 		try {
-			let result;
-			if (this.run.replay) {
-				const key = JSON.stringify([this.id, "effect", seq]), recorded = this.run.replay.get(key);
-				if (!recorded || recorded.operation !== effect.operation || !jsonEqual(recorded.arguments, args) || (recorded.attempt ?? 1) !== attempt) throw new Failure(Failure.Defect, Runtime.ReplayMismatch);
-				this.run.usedReplay.add(key);
-				if (recorded.cancelled) throw cancelFailure();
-				if (recorded.failure) throw failureFromData(recorded.failure);
-				result = clone(recorded.result);
-			} else result = await this.callOperation(effect.operation, args, attempt);
+			const raw = this.run.replay ? this.replayResult(seq, effect.operation, args, attempt) : await this.callOperation(effect.operation, args, attempt);
 			checkSignal(this.controller.signal);
-			try { this.run.validate(result); }
-			catch (error) {
-				if (error instanceof Failure && error.kind === Failure.Contract) throw new Failure(Failure.Defect, error.code);
-				throw error;
-			}
-			result = normalise(result);
+			const result = this.validateResult(raw);
 			entry.result = clone(result);
 			this.mark(result, seq);
 			return result;
@@ -391,16 +410,7 @@ class Strand {
 		const handles = pairs.map(([, value]) => value).filter(value => value instanceof Handle);
 		if (new Set(handles).size !== handles.length || handles.some(handle => handle.owner !== this || handle.joined)) throw new Failure(Failure.Defect, Runtime.StrandUnjoined);
 		const keys = pairs.map(([key]) => key);
-		let decision, recorded;
-		if (racing) {
-			decision = { instruction: "race", strand: this.id, ordinal: this.run.next(this, "race"), keys };
-			if (this.run.replay) {
-				const key = JSON.stringify([this.id, "race", decision.ordinal]);
-				recorded = this.run.replay.get(key);
-				if (!recorded || !jsonEqual(recorded.keys, keys)) throw new Failure(Failure.Defect, Runtime.ReplayMismatch);
-				this.run.usedReplay.add(key);
-			}
-		}
+		const [decision, recorded] = this.run.decision(this, racing ? "race" : "join", keys);
 		const strands = [], tasks = [];
 		for (const [key, item] of pairs) {
 			if (item instanceof Handle) { strands.push(item.strand); tasks.push(item.task); }
@@ -423,7 +433,14 @@ class Strand {
 						firstError = all[winner].error;
 					} else { decision.cancelled = true; firstError = cancelFailure(); }
 					this.run.appendJournal(decision);
-				} else firstError = [...all].sort((a, b) => a.order - b.order).find(outcome => outcome.error)?.error;
+				} else if (recorded) {
+					decision.failed = recorded.failed;
+					firstError = all[keys.indexOf(recorded.failed)].error;
+				} else {
+					// Replay can finish a cancelled sibling before the failure that cancelled it.
+					const errors = all.filter(outcome => outcome.error).sort((a, b) => a.order - b.order);
+					firstError = (errors.find(outcome => outcome.error.kind !== Failure.Cancel) ?? errors[0])?.error;
+				}
 			} else {
 				const completed = new Map();
 				const pending = new Map(tasks.map((task, index) => [index, task.then(outcome => { completed.set(index, outcome); return outcome; })]));
@@ -442,7 +459,10 @@ class Strand {
 						decision.winner = keys[index];
 						this.run.appendJournal(decision);
 					}
-					if (outcome.error) firstError = outcome.error;
+					if (outcome.error) {
+						firstError = outcome.error;
+						if (!racing) decision.failed = keys[index];
+					}
 					if (racing || firstError) break;
 				}
 			}
@@ -453,6 +473,13 @@ class Strand {
 			all.forEach((outcome, index) => { outcomes[index] = outcome; });
 			for (const handle of handles) handle.joined = true;
 			for (const child of strands) mergeEntries(this.entries, child.entries);
+		}
+		if (!racing && Object.hasOwn(decision, "failed")) {
+			// Ordinary sibling cancellations need no extra journal entry.
+			const failures = outcomes.filter(({ error }) => error && error.kind !== Failure.Cancel);
+			const competing = failures.length > 1 && firstError && firstError.kind !== Failure.Cancel;
+			if (recorded && !competing) throw new Failure(Failure.Defect, Runtime.ReplayMismatch);
+			if (competing) this.run.appendJournal(decision);
 		}
 		for (const outcome of outcomes) {
 			if (outcome.error?.code === Runtime.ReplayMismatch) firstError = outcome.error;

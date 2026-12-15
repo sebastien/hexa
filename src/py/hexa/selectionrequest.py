@@ -55,13 +55,15 @@ def selectionValidate(options, value, catalog):
 		if not isinstance(item, dict):
 			add(Issue.Mismatch, *path)
 			return False
-		for key in item.keys() - allowed:
-			add(Issue.Unexpected, *path, key)
-		for key in required - item.keys():
-			add(Issue.Missing, *path, key)
+		for key in item:
+			if key not in allowed:
+				add(Issue.Unexpected, *path, key)
+		for key in required:
+			if key not in item:
+				add(Issue.Missing, *path, key)
 		return True
 
-	if not keys(value, {"version", "selections", "relations"}, {"version", "selections"}):
+	if not keys(value, ("version", "selections", "relations"), ("version", "selections")):
 		contractFailure(issues)
 	selections = value.get("selections")
 	result = {"version": value.get("version"), "selections": {}, "relations": []}
@@ -73,7 +75,7 @@ def selectionValidate(options, value, catalog):
 		for alias, selection in selections.items():
 			if not isinstance(alias, str) or not ALIAS_RE.fullmatch(alias):
 				add(Issue.Mismatch, "selections", alias)
-			if not keys(selection, {"from", "attributes"}, {"from", "attributes"}, "selections", alias):
+			if not keys(selection, ("from", "attributes"), ("from", "attributes"), "selections", alias):
 				continue
 			source, attributes = selection.get("from"), selection.get("attributes")
 			permitted = options["entitySets"].get(source) if isinstance(source, str) and source in entitySets else None
@@ -98,7 +100,7 @@ def selectionValidate(options, value, catalog):
 		add(Issue.Constraint, "relations")
 	seen = set()
 	for index, relation in enumerate(relations):
-		if not keys(relation, {"type", "participants"}, {"type", "participants"}, "relations", index):
+		if not keys(relation, ("type", "participants"), ("type", "participants"), "relations", index):
 			continue
 		kind, participants = relation.get("type"), relation.get("participants")
 		if not isinstance(kind, str) or kind not in options["relations"] or kind not in relationTypes:
@@ -108,7 +110,7 @@ def selectionValidate(options, value, catalog):
 			add(Issue.Constraint, "relations", index, "type")
 		seen.add(kind)
 		roles = relationTypes[kind].get("roles", {})
-		if not keys(participants, set(roles), set(roles), "relations", index, "participants"):
+		if not keys(participants, roles, roles, "relations", index, "participants"):
 			continue
 		normalised = {}
 		for role, aliases in participants.items():

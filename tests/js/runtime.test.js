@@ -1,6 +1,7 @@
 /** Module: runtime.test — Structured concurrency, retry, cancellation and replay. */
 
 import { expect, test } from "bun:test";
+import fixture from "../fixtures/replay-parity.json";
 
 import { Failure, Gap, Issue, Text, codes, profile } from "hexa/shapes.js";
 import { Policy, always, collect, each, lift, parallel, recover, retry } from "hexa/combinators.js";
@@ -288,11 +289,27 @@ test("sibling failure cancels pending host work and joins cleanup", async () => 
 	let cancelled = false;
 	function* Together(env) { return yield join([env.Block(), env.Bad()]); }
 	const failure = await failed(run({
+		record: true,
 		Block: context => new Promise((resolve, reject) => context.signal.addEventListener("abort", () => { cancelled = true; reject(new DOMException("abort", "AbortError")); }, { once: true })),
 		Bad() { throw new Gap(Reason.Missing); },
 	}, Together));
 	expect(failure.code).toBe(Reason.Missing);
 	expect(cancelled).toBe(true);
+	const replayed = await failed(run({ replay: failure.journal.toReversed() }, Together));
+	expect([replayed.kind, replayed.code]).toEqual([Failure.Gap, Reason.Missing]);
+});
+
+test("a throwing classifier journals a replayable defect", async () => {
+	function* Read(env) { return yield env.Read(); }
+	const failure = await failed(run({
+		record: true,
+		Read() { throw new Error("host"); },
+		FailureClassify() { throw new Error("classifier"); },
+	}, Read));
+	expect(failure.kind).toBe(Failure.Defect);
+	expect(failure.journal[0].failure).toMatchObject({ kind: "Defect", code: "Issue.Mismatch", detail: "classifier" });
+	const replayed = await failed(run({ replay: failure.journal }, Read));
+	expect([replayed.kind, replayed.code, replayed.cause.message]).toEqual([Failure.Defect, Issue.Mismatch, "classifier"]);
 });
 
 test("host cancellation closes generators without recovery or always cleanup", async () => {
@@ -324,7 +341,53 @@ test("yield during generator closure is a defect", async () => {
 
 test("timeout host failures classify as cancellation", async () => {
 	function* Read(env) { return yield env.Read(); }
-	expect((await failed(run({ Read() { throw new DOMException("timeout", "TimeoutError"); } }, Read))).kind).toBe(Failure.Cancel);
+	const failure = await failed(run({ record: true, Read() { throw new DOMException("timeout", "TimeoutError"); } }, Read));
+	expect(failure.kind).toBe(Failure.Cancel);
+	expect(failure.journal[0].cancelled).toBe(true);
+});
+
+test("join replay uses the recorded failing participant, not scheduling or entry order", async () => {
+	function* Together(env) {
+		yield join([ledger()]);
+		return yield join({ A: env.Bad("A"), B: env.Bad("B") });
+	}
+	const [decision, a, b] = fixture.competingFailures;
+	expect((await failed(run({ replay: [a, b] }, Together))).kind).toBe(Failure.Gap);
+	for (const invalid of [{ ...decision, failed: "C" }, { ...decision, cancelled: true }]) {
+		const error = await failed(run({ replay: [invalid, a, b] }, Together));
+		expect([error.kind, error.code]).toEqual([Failure.Contract, Runtime.ReplayMismatch]);
+	}
+	for (const replay of [[decision, a, b], [b, a, decision]]) {
+		const failure = await failed(run({ replay, record: true }, Together));
+		expect(failure.code).toBe(Issue.Unexpected);
+		expect(failure.journal.at(-1)).toMatchObject(decision);
+	}
+	const live = await failed(run({ record: true, Bad(key) { throw new Gap(key === "A" ? Issue.Missing : Issue.Unexpected); } }, Together));
+	const selected = live.journal.at(-1);
+	expect(selected).toMatchObject({ ...decision, failed: live.code === Issue.Missing ? "A" : "B" });
+	expect((await failed(run({ replay: live.journal }, Together))).code).toBe(live.code);
+	const { failure, ...work } = b;
+	for (const replay of [[decision, a, { ...work, result: 1 }], [{ ...decision, keys: ["B", "A"] }, a, b]]) {
+		expect((await failed(run({ replay }, Together))).code).toBe(Runtime.ReplayMismatch);
+	}
+});
+
+test("join replay preserves failure over sibling cancellation", async () => {
+	function* Together(env) { return yield join([env.Wait(), env.Bad()]); }
+	const failure = await failed(run({ replay: fixture.failedJoin }, Together));
+	expect([failure.kind, failure.code]).toEqual([Failure.Gap, Issue.Missing]);
+});
+
+test("join replay preserves cancellation alone and rejects invalid outcomes", async () => {
+	function* Together(env) { return yield join([env.Read()]); }
+	const entry = { strand: "/0", seq: 0, operation: "Read", arguments: [] };
+	for (const outcome of fixture.cancellations) {
+		expect((await failed(run({ replay: [{ ...entry, ...outcome }] }, Together))).kind).toBe(Failure.Cancel);
+	}
+	for (const outcome of fixture.invalidOutcomes) {
+		const failure = await failed(run({ replay: [{ ...entry, ...outcome }] }, Together));
+		expect([failure.kind, failure.code]).toEqual([Failure.Contract, Runtime.ReplayMismatch]);
+	}
 });
 
 test("successful runs do not abort completed host contexts", async () => {

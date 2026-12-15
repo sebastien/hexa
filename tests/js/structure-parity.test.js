@@ -8,8 +8,9 @@ import * as Shapes from "hexa/shapes.js";
 import * as Combinators from "hexa/combinators.js";
 import * as Runtime from "hexa/runtime.js";
 import * as Http from "hexa/http.js";
-import { REGISTRY } from "../../src/js/hexa/core.js";
-import { captureState } from "../../src/js/hexa/shape.js";
+import { REGISTRY } from "hexa/core.js";
+import { Captures, Slot, captureState, compileShape, validateShape } from "hexa/shape.js";
+import { Transform } from "hexa/template.js";
 
 const fixture = JSON.parse(readFileSync(new URL("../fixtures/structure-parity.json", import.meta.url), "utf8"));
 const { Any, Failure, Int, Issue, Text, capture, codec, codes, either, errors, evidence, gather, lossy, pattern, slot, via, where } = Shapes;
@@ -18,6 +19,20 @@ test("public module exports match the shared binding contract", () => {
 	for (const [name, module] of Object.entries({ shapes: Shapes, combinators: Combinators, runtime: Runtime, http: Http })) {
 		expect(Object.keys(module).sort()).toEqual(fixture.exports[name].toSorted());
 	}
+});
+
+test("integration imports support local declarations outside the global registry", () => {
+	const field = new Slot("ParityLocalSlot", Text);
+	const operation = new Transform({ name: "ParityLocalTransform", function: value => value.toUpperCase(), inputs: [Text], output: Text, gaps: [], examples: [] });
+	const registry = new Map(REGISTRY).set(field.name, field).set(operation.name, operation);
+	const shape = compileShape(Shapes.decode("$ParityLocalSlot", null, { registry }));
+	validateShape(shape);
+	const captures = capture("ok", shape);
+	expect(captures).toBeInstanceOf(Captures);
+	expect(captures[field.symbol]).toBe("ok");
+	expect(Shapes.decode("$ParityLocalTransform", null, { registry })).toBe(operation);
+	expect(REGISTRY.has(field.name)).toBe(false);
+	expect(REGISTRY.has(operation.name)).toBe(false);
 });
 
 test("constraint identities include the predicate and reject invalid callbacks", () => {
@@ -77,6 +92,28 @@ test("local capture names cannot overwrite capture engine state", () => {
 		const captures = capture("ok", either(shape, Text));
 		expect(captures[name]).toBe("ok");
 		expect(evidence(captures, name)).toEqual({ raw: "ok", location: "" });
+	}
+});
+
+test("callback codecs intern equal declarations and reject changes", () => {
+	const options = { source: Text, canonical: Text, parse: value => value.toUpperCase(), format: value => value.toLowerCase() };
+	const first = codec("ParityCallbacks", options);
+	expect(codec("ParityCallbacks", { ...options })).toBe(first);
+	for (const change of [{ parse: options.format }, { format: options.parse }, { source: Any }, { examples: [{ input: "a", output: "A" }] }]) {
+		expect(() => codec("ParityCallbacks", { ...options, ...change })).toThrow("Runtime.NameRedeclared");
+	}
+});
+
+test("table codecs accept empty parameters only", () => {
+	const options = { source: Text, canonical: Text, map: { A: "a" } };
+	expect(codec("ParityEmptyParams", { ...options, params: {} }).convert("a")).toBe("A");
+	expect(() => codec("ParityTableParams", { ...options, params: { value: Text } })).toThrow(TypeError);
+});
+
+test("DecimalText accepts zero-padded exponents", () => {
+	for (const item of fixture.paddedExponents) {
+		const value = "1e" + item.sign + "0".repeat(5000) + item.digits;
+		expect(Shapes.DecimalText.convert(value)).toBe(item.expected);
 	}
 });
 

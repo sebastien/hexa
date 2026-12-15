@@ -6,10 +6,10 @@ import unittest
 
 from hexa.combinators import (
 	Policy, admit, always, bound, choose, collect, each, fold, lift,
-	guard, otherwise, pipe, project, recover, stage, stages, tap, when,
+	guard, otherwise, pipe, project, recover, select, stage, stages, tap, when,
 )
-from hexa.runtime import Checks, Ledger, Runtime, report, run
-from hexa.shapes import Failure, Gap, Int, Text, Tuple, codes, decode, either, encode, slots, tolerant
+from hexa.runtime import Checks, Ledger, Runtime, inert, join, race, report, run
+from hexa.shapes import Any, Failure, Gap, Int, Issue, Text, Tuple, codes, decode, either, encode, slots, tolerant
 
 # -----------------------------------------------------------------------------
 #
@@ -63,6 +63,30 @@ class CombinatorTests(unittest.IsolatedAsyncioTestCase):
 			await run({}, recover(pipe(Missing, fixed), Policy.Substitute("bad")), "bad")
 		self.assertIs(caught.exception.kind, Failure.Defect)
 		self.assertEqual(await run({}, recover(pipe(Missing, guard(lambda env: Int, TestReason.Missing)), Policy.Substitute("dynamic")), "bad"), "dynamic")
+
+	async def test_literal_null_output_and_composed_substitution(self):
+		identity = lift(lambda value: value)
+		checked = stage(identity, output=None)
+		self.assertIsNone(await run({}, checked, None))
+		self.assertEqual(await run({}, stage(identity), 1), 1)
+		source = pipe(identity, stage(Missing, output=Int))
+		self.assertEqual(await run({}, recover(source, Policy.Substitute(1)), 0), 1)
+		for item in (checked, recover(source, Policy.Substitute("bad")), recover(stage(Missing, output=None), Policy.Substitute(1))):
+			with self.assertRaises(Failure) as caught:
+				await run({}, item, 1)
+			self.assertIs(caught.exception.kind, Failure.Defect)
+
+	def test_inert_selection_and_concurrent_containers(self):
+		self.assertEqual(next(select("*")(inert({}), [7])), [{"value": 7, "location": "/0"}])
+		class Invalid:
+			def copy(self):
+				raise AssertionError("unexpected copy")
+		for make in (join, race):
+			with self.assertRaises(TypeError):
+				make(Invalid())
+			items = [object()]
+			instruction = make(items)
+			self.assertIs(instruction.items[0], items.pop())
 
 	async def test_naming(self):
 		class Pipeline(stages):
@@ -185,6 +209,14 @@ class CombinatorTests(unittest.IsolatedAsyncioTestCase):
 
 	async def test_choose_admit_and_bound(self):
 		route = choose(when(Int, lift(lambda value: value + 1)), otherwise(lift(lambda value: "fallback")))
+		self.assertIs(route.input, Any)
+		identity = lift(lambda value: value)
+		restricted = choose(when(Int, identity), when(Text, identity))
+		self.assertEqual(restricted.input, either(Int, Text))
+		self.assertEqual(await run({}, stage(restricted, output=Int), 2), 2)
+		with self.assertRaises(Failure) as caught:
+			await run({}, stage(restricted, output=Int), None)
+		self.assertIs(caught.exception.kind, Failure.Shape)
 		self.assertEqual(await run({}, route, 1), 2)
 		self.assertEqual(await run({}, route, "text"), "fallback")
 		with self.assertRaises(TypeError):
@@ -195,6 +227,11 @@ class CombinatorTests(unittest.IsolatedAsyncioTestCase):
 		with self.assertRaises(Failure) as caught:
 			await run({"policy": {"maxItems": 1}}, bound("maxItems", len), [1, 2])
 		self.assertIs(caught.exception.kind, Failure.Budget)
+		for key in ("missingLimit", "constructor", "contracts"):
+			with self.assertRaises(Failure) as caught:
+				await run({}, bound(key, len), [])
+			self.assertIs(caught.exception.kind, Failure.Defect)
+			self.assertIs(caught.exception.code, Issue.Mismatch)
 
 	async def test_fold_and_tap(self):
 		def Accumulate(env, accumulator, value):

@@ -1,0 +1,13 @@
+{
+	"query": {"x": [0.000001, 1e-7, -0.0, 1.25, true, "a b~*"]},
+	"search": "?x=0.000001&x=1e-7&x=0&x=1.25&x=true&x=a+b%7E*",
+	"invalid": [
+		{"path": "clients/7"},
+		{"path": "/clients/7", "method": "TRACE"},
+		{"path": "/clients/7", "method": []},
+		{"path": "/clients/7", "api": "other"},
+		{"path": "/clients/7", "api": []},
+		{"path": "/clients/7", "api": 1},
+		{"path": "/x", "query": {"a": {"b": 1}}}
+	]
+}

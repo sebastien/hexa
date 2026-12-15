@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import unittest
+from pathlib import Path
 
 from hexa.combinators import Policy, always, backoff, collect, lift, parallel, recover, retry, stages
 from hexa.runtime import Ledger, Runtime, fork, inert, join, ledger, p, race, report, run
-from hexa.shapes import Failure, Gap, codes, encode
+from hexa.shapes import Failure, Gap, Issue, codes, encode
 
 # -----------------------------------------------------------------------------
 #
@@ -16,6 +18,7 @@ from hexa.shapes import Failure, Gap, codes, encode
 # -----------------------------------------------------------------------------
 
 TestReason = codes("RuntimeTest", "Missing", "Transient")
+REPLAY = json.loads((Path(__file__).parent / "fixtures" / "replay-parity.json").read_text())
 
 # -----------------------------------------------------------------------------
 #
@@ -486,9 +489,29 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 		def Retrieve(env):
 			return (yield join([env.Read("slow"), env.Read("bad")]))
 		with self.assertRaises(Failure) as caught:
-			await run({"Read": read}, Retrieve)
+			await run({"Read": read, "record": True}, Retrieve)
 		self.assertIs(caught.exception.kind, Failure.Effect)
 		self.assertTrue(cancelled.is_set())
+		with self.assertRaises(Failure) as replayed:
+			await run({"replay": list(reversed(caught.exception.journal))}, Retrieve)
+		self.assertEqual((replayed.exception.kind, replayed.exception.code), (Failure.Effect, Issue.Mismatch))
+
+	async def test_classifier_defect_replays(self):
+		def Read(env):
+			return (yield env.Read())
+		def read(context):
+			raise OSError("host")
+		def classify(error):
+			raise ValueError("classifier")
+		with self.assertRaises(Failure) as caught:
+			await run({"Read": read, "FailureClassify": classify, "record": True}, Read)
+		self.assertIs(caught.exception.kind, Failure.Defect)
+		journal = caught.exception.journal
+		self.assertEqual(journal[0]["failure"]["detail"], "classifier")
+		with self.assertRaises(Failure) as replayed:
+			await run({"replay": journal}, Read)
+		self.assertEqual((replayed.exception.kind, replayed.exception.code), (Failure.Defect, Issue.Mismatch))
+		self.assertEqual(str(replayed.exception.__cause__), "classifier")
 
 	async def test_cancel_closes_without_recovery_or_always(self):
 		closed, cleanup = [], []
@@ -520,8 +543,62 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 		def Waiting(env):
 			yield env.Read()
 		with self.assertRaises(Failure) as caught:
-			await run({"Read": read}, recover(Waiting, Policy.Substitute(1), on=[Failure.Cancel]))
+			await run({"Read": read, "record": True}, recover(Waiting, Policy.Substitute(1), on=[Failure.Cancel]))
 		self.assertIs(caught.exception.kind, Failure.Cancel)
+		self.assertIs(caught.exception.journal[0]["cancelled"], True)
+
+	async def test_join_replay_competing_failures(self):
+		def Together(env):
+			yield join([ledger()])
+			return (yield join({"A": env.Bad("A"), "B": env.Bad("B")}))
+		def bad(key, context):
+			raise Gap(Issue.Missing if key == "A" else Issue.Unexpected)
+		decision, a, b = REPLAY["competingFailures"]
+		with self.assertRaises(Failure) as legacy:
+			await run({"replay": [a, b]}, Together)
+		self.assertIs(legacy.exception.kind, Failure.Gap)
+		for invalid in ({**decision, "failed": "C"}, {**decision, "cancelled": True}):
+			with self.assertRaises(Failure) as caught:
+				await run({"replay": [invalid, a, b]}, Together)
+			self.assertEqual((caught.exception.kind, caught.exception.code), (Failure.Contract, Runtime.ReplayMismatch))
+		for replay in ([decision, a, b], [b, a, decision]):
+			with self.assertRaises(Failure) as caught:
+				await run({"replay": replay, "record": True}, Together)
+			self.assertIs(caught.exception.code, Issue.Unexpected)
+			self.assertEqual(caught.exception.journal[-1], {**decision, "index": 2})
+		with self.assertRaises(Failure) as live:
+			await run({"record": True, "Bad": bad}, Together)
+		selected = "A" if live.exception.code is Issue.Missing else "B"
+		self.assertEqual(live.exception.journal[-1], {**decision, "failed": selected, "index": 2})
+		with self.assertRaises(Failure) as replayed:
+			await run({"replay": live.exception.journal}, Together)
+		self.assertIs(replayed.exception.code, live.exception.code)
+		success = {**b, "result": 1}
+		del success["failure"]
+		for replay in ([decision, a, success], [{**decision, "keys": ["B", "A"]}, a, b]):
+			with self.assertRaises(Failure) as caught:
+				await run({"replay": replay}, Together)
+			self.assertIs(caught.exception.code, Runtime.ReplayMismatch)
+
+	async def test_join_replay_failure_precedes_sibling_cancellation(self):
+		def Together(env):
+			return (yield join([env.Wait(), env.Bad()]))
+		with self.assertRaises(Failure) as caught:
+			await run({"replay": REPLAY["failedJoin"]}, Together)
+		self.assertEqual((caught.exception.kind, caught.exception.code), (Failure.Gap, Issue.Missing))
+
+	async def test_join_replay_cancellation(self):
+		def Together(env):
+			return (yield join([env.Read()]))
+		entry = {"strand": "/0", "seq": 0, "operation": "Read", "arguments": []}
+		for outcome in REPLAY["cancellations"]:
+			with self.assertRaises(Failure) as caught:
+				await run({"replay": [{**entry, **outcome}]}, Together)
+			self.assertIs(caught.exception.kind, Failure.Cancel)
+		for outcome in REPLAY["invalidOutcomes"]:
+			with self.assertRaises(Failure) as caught:
+				await run({"replay": [{**entry, **outcome}]}, Together)
+			self.assertEqual((caught.exception.kind, caught.exception.code), (Failure.Contract, Runtime.ReplayMismatch))
 
 	async def test_close_yielded(self):
 		started, signal = asyncio.Event(), asyncio.Event()

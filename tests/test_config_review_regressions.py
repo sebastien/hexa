@@ -2,19 +2,44 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 
-from hexa.shapes import Failure, Int, Issue, Profile, SelectionRequest, Text, decode, encode, rest, transform
+from hexa.shapes import DecimalText, Failure, Int, Issue, Profile, SelectionRequest, Text, decode, encode, pattern, profile, rest, transform
 
 
+FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "configuration-parity.json").read_text())
 OPTIONS = {"versions": [1], "maxSelections": 2, "maxRelations": 1, "entitySets": {"People": []}, "relations": ["Membership"]}
 CATALOG = {"entitySets": {"People": {"type": "Person", "attributes": {}}}, "relations": {"Membership": {"roles": {"member": "Person"}}}}
 
 
 class ConfigReviewTests(unittest.TestCase):
 	"""Check caller boundaries without changing execution behavior."""
+
+	def test_malformed_configuration(self):
+		for value in FIXTURE["malformed"]:
+			with self.subTest(value=value), self.assertRaises(Failure) as caught:
+				decode(value)
+			self.assertEqual((caught.exception.kind, caught.exception.code), (Failure.Contract, Issue.Mismatch))
+
+	def test_pattern_permissions(self):
+		caller = profile("ConfigPatterns", constructors=[pattern], codecs=[DecimalText])
+		self.assertEqual(decode({"$pattern": "{Name:DecimalText}"}, caller).kind, "pattern")
+		for source in FIXTURE["forbiddenPatterns"]:
+			with self.subTest(source=source), self.assertRaises(Failure) as caught:
+				decode({"$pattern": source}, caller)
+			self.assertEqual(caught.exception.issues, [{"code": Profile.Forbidden, "path": ["$pattern"]}])
+
+	def test_selection_order(self):
+		case = FIXTURE["selection"]
+		catalog = {**CATALOG, "relations": {"Membership": {"roles": {"target": "Person", "source": "Person"}}}}
+		with self.assertRaises(Failure) as caught:
+			SelectionRequest.validate(OPTIONS, case["request"], catalog)
+		self.assertEqual(caught.exception.path, case["paths"][0])
+		self.assertEqual([issue["path"] for issue in caught.exception.issues], case["paths"])
 
 	def test_transform_declaration(self):
 		with self.assertRaises(TypeError):
@@ -36,6 +61,14 @@ class ConfigReviewTests(unittest.TestCase):
 			"map": {"A": "a"}, "gaps": {}, "examples": [{"input": "a", "output": "A"}]}}
 		self.assertEqual(encode(decode(encoded)), encoded)
 
+	def test_codec_signature_json_equality(self):
+		encoded = {"$codec": {"name": "ConfigLiteral", "source": 1, "canonical": "$Text", "map": {}, "gaps": {}}}
+		decode(encoded)
+		encoded["$codec"]["source"] = True
+		with self.assertRaises(Failure) as caught:
+			decode(encoded)
+		self.assertIs(caught.exception.code, Issue.Mismatch)
+
 	def test_selection_contract_errors(self):
 		for value in (None, [], 1):
 			with self.subTest(value=value), self.assertRaises(Failure) as caught:
@@ -43,7 +76,7 @@ class ConfigReviewTests(unittest.TestCase):
 			self.assertEqual(caught.exception.issues, [{"code": Issue.Mismatch, "path": []}])
 		with self.assertRaises(Failure) as caught:
 			SelectionRequest.validate(OPTIONS, {}, CATALOG)
-		self.assertEqual({tuple(item["path"]) for item in caught.exception.issues}, {("version",), ("selections",)})
+		self.assertEqual([item["path"] for item in caught.exception.issues], [["version"], ["selections"]])
 		with self.assertRaises(Failure) as caught:
 			SelectionRequest.validate(OPTIONS, {"version": True, "selections": {}, "relations": None}, CATALOG)
 		self.assertEqual(caught.exception.issues, [

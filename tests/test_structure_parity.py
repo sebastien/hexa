@@ -10,9 +10,11 @@ from pathlib import Path
 from hexa.combinators import backoff, lift, stages
 from hexa.core import REGISTRY
 from hexa.runtime import Runtime
+from hexa.shape import Captures, Slot, compileShape, validateShape
 from hexa.shapes import (
-	Any, Failure, Int, Issue, Text, capture, codec, codes, decode, either, encode, errors, evidence, gather, lossy, pattern, request, slot, slots, transform, via, where,
+	Any, DecimalText, Failure, Int, Issue, Text, capture, codec, codes, decode, either, encode, errors, evidence, gather, lossy, pattern, request, slot, slots, transform, via, where,
 )
+from hexa.template import Transform
 
 FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "structure-parity.json").read_text())
 
@@ -24,6 +26,19 @@ class StructureParityTests(unittest.TestCase):
 		for name, expected in FIXTURE["exports"].items():
 			module = importlib.import_module("hexa." + name)
 			self.assertEqual(sorted(module.__all__), sorted(expected))
+
+	def test_integration_imports(self):
+		field = Slot("ParityLocalSlot", Text)
+		operation = Transform("ParityLocalTransform", str.upper, (Text,), Text)
+		registry = {**REGISTRY, field.name: field, operation.name: operation}
+		shape = compileShape(decode("$ParityLocalSlot", registry=registry))
+		validateShape(shape)
+		captures = capture("ok", shape)
+		self.assertIsInstance(captures, Captures)
+		self.assertEqual(captures[field], "ok")
+		self.assertIs(decode("$ParityLocalTransform", registry=registry), operation)
+		self.assertNotIn(field.name, REGISTRY)
+		self.assertNotIn(operation.name, REGISTRY)
 
 	def test_constraint_identity(self):
 		def predicate(value):
@@ -84,6 +99,26 @@ class StructureParityTests(unittest.TestCase):
 				captures = capture("ok", either(pattern("{" + name + "}"), Text))
 				self.assertEqual(captures[name], "ok")
 				self.assertEqual(evidence(captures, name), {"raw": "ok", "location": ""})
+
+	def test_codec_redeclaration(self):
+		options = dict(source=Text, canonical=Text, parse=str.upper, format=lambda value, original=None: value.lower())
+		first = codec("ParityCallbacks", **options)
+		self.assertIs(codec("ParityCallbacks", **options), first)
+		for change in (dict(parse=str.lower), dict(format=str.upper), dict(source=Any), dict(examples=[{"input": "a", "output": "A"}])):
+			with self.assertRaises(Failure) as caught:
+				codec("ParityCallbacks", **(options | change))
+			self.assertIs(caught.exception.code, Runtime.NameRedeclared)
+
+	def test_table_params(self):
+		options = dict(source=Text, canonical=Text, map={"A": "a"})
+		self.assertEqual(codec("ParityEmptyParams", params={}, **options).convert("a"), "A")
+		with self.assertRaises(TypeError):
+			codec("ParityTableParams", params={"value": Text}, **options)
+
+	def test_padded_exponents(self):
+		for item in FIXTURE["paddedExponents"]:
+			value = "1e" + item["sign"] + "0" * 5000 + item["digits"]
+			self.assertEqual(DecimalText.convert(value), item["expected"])
 
 	def test_codec_instance_identity(self):
 		family = codec("ParityFamily", params={"value": Any}, source=Text, canonical=Text,

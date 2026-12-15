@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -10,7 +11,7 @@ from .core import ABSENT, DEFAULT_DELAY, FAILURE_MEMBERS, Failure, Gap, Immutabl
 from .profile import RequestFormat, admitData
 from .instructions import LedgerRead, Parallel, Report
 from .selector import matches
-from .shape import Slot, capture, check, compileShape, definiteReferences, errors, mergeCaptures, references, validateShape
+from .shape import Any, Slot, capture, check, compileShape, definiteReferences, either, errors, mergeCaptures, references, validateShape
 from .stage import Stage, asStage, stage
 from .template import compileTemplate, expand, outputShape, validateTemplateReferences
 from .vocabulary import Location, Origin
@@ -212,7 +213,7 @@ def select(selector):
 	def execute(env, value):
 		occurrences = matches(value, selector)
 		for occurrence in occurrences:
-			origin = env.strand.origin(value, occurrence["location"])
+			origin = env.strand.origin(value, occurrence["location"]) if env.strand is not None else None
 			if origin is not None:
 				occurrence["origin"] = origin
 		return (yield occurrences)
@@ -302,7 +303,8 @@ def choose(*branches):
 			if branch.shape is None or not errors(value, branch.shape):
 				return (yield from branch.stage(env, value))
 		raise Failure(Failure.Shape, Issue.Mismatch)
-	return Stage(execute, "choose")
+	shape = Any if branches[-1].shape is None else either(*(branch.shape for branch in branches))
+	return Stage(execute, "choose", input=shape)
 
 
 def recover(source, policy, **options):
@@ -366,7 +368,10 @@ def admit(*rules):
 def bound(key, measure):
 	"""Fail when a measured value exceeds its host policy budget."""
 	def execute(env, value):
-		if measure(value) > env.policy[key]:
+		limit = env.policy.get(key)
+		if type(limit) is not int and not (type(limit) is float and math.isfinite(limit)):
+			raise Failure(Failure.Defect, Issue.Mismatch)
+		if measure(value) > limit:
 			raise Failure(Failure.Budget, Issue.Constraint)
 		return (yield value)
 	return Stage(execute, "bound")

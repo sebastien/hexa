@@ -27,7 +27,8 @@ function captureFields(segment) {
  * `*` visits list items; `{field:$slot}` captures fields without descending.
  */
 export function matches(value, selector) {
-	const segments = selector ? selector.split("/") : [], result = [];
+	const segments = selector ? selector.split("/").map(part => part.startsWith("{") && part.endsWith("}") ? captureFields(part) : part) : [];
+	const result = [];
 	function visit(item, index, path, captures) {
 		if (index === segments.length) {
 			const entry = { value: item, location: pointer(path) };
@@ -36,9 +37,9 @@ export function matches(value, selector) {
 			return;
 		}
 		const segment = segments[index];
-		if (segment.startsWith("{") && segment.endsWith("}")) {
+		if (typeof segment !== "string") {
 			let inner;
-			try { inner = mergeCaptures(capture(item, captureFields(segment)), captures); }
+			try { inner = mergeCaptures(capture(item, segment), captures); }
 			catch (error) {
 				if (error instanceof Failure && [Failure.Shape, Failure.Gap].includes(error.kind)) throw new Gap(error.code, { path: error.path, location: pointer(path) });
 				throw error;

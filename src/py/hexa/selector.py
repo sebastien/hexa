@@ -42,7 +42,8 @@ def matches(value: object, selector: str) -> list[dict]:
 	`*` traverses lists; capture blocks match the current value. Missing or
 	mismatched paths raise `Gap`.
 	"""
-	segments = selector.split("/") if selector else []
+	segments = [captureFields(part) if part.startswith("{") and part.endswith("}") else part
+		for part in selector.split("/")] if selector else []
 	result = []
 
 	def visit(item, index, path, captures):
@@ -53,9 +54,9 @@ def matches(value: object, selector: str) -> list[dict]:
 			result.append(entry)
 			return
 		segment = segments[index]
-		if segment.startswith("{") and segment.endswith("}"):
+		if isinstance(segment, Shape):
 			try:
-				inner = capture(item, captureFields(segment))
+				inner = capture(item, segment)
 				mergeCaptures(inner, captures)
 			except Failure as failure:
 				if failure.kind in (Failure.Shape, Failure.Gap):

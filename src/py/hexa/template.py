@@ -5,8 +5,8 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 
-from .core import ABSENT, Failure, Gap, Issue, codeNamespace, freeze, reasonNamed, register
-from .shape import Shape, asCaptures, capture, checkOutput, children, compatible, compileShape, errors, isCollectionSlot, mergeCaptures, rest
+from .core import ABSENT, REGISTRY, Failure, Gap, Issue, codeNamespace, freeze, jsonEqual, reasonNamed, register, thaw
+from .shape import Shape, Text, asCaptures, capture, checkOutput, children, compatible, compileShape, either, errors, isCollectionSlot, mergeCaptures, nullable, rest
 
 # -----------------------------------------------------------------------------
 #
@@ -54,11 +54,10 @@ def compileTemplate(value: object) -> Shape:
 	if isinstance(value, dict):
 		return Shape("struct", tuple((key[:-1] if key.endswith("?") else key, key.endswith("?"), compileTemplate(item)) for key, item in value.items()))
 	if isinstance(value, list):
-		if len(value) == 1:
-			child = compileShape(value[0])
-			if isCollectionSlot(child):
-				return Shape("list", (Shape("gather", (child,)),))
-		return Shape("tuple", tuple(compileTemplate(item) for item in value))
+		items = tuple(compileTemplate(item) for item in value)
+		if len(items) == 1 and isCollectionSlot(items[0]):
+			return Shape("list", (Shape("gather", items),))
+		return Shape("tuple", items)
 	return compileShape(value)
 
 
@@ -167,7 +166,8 @@ def outputShape(template: Shape) -> Shape:
 	if template.kind == "derive":
 		return template.args[0].output
 	if template.kind == "parsed":
-		return compileShape(str)
+		# A collection can be parsed as a whole or gathered item by item.
+		return either(Text, [nullable(Text)]) if template.args[0].shape.kind == "list" else Text
 	if template.kind in ("struct", "loose"):
 		return Shape(template.kind, tuple((key, optionalKey or child.kind in ("optional", "parsed"), outputShape(child)) for key, optionalKey, child in template.args))
 	if template.kind in ("tuple", "list"):
@@ -200,6 +200,10 @@ def transform(name: str, function: object, *, inputs, output: object, gaps=(), e
 		raise TypeError("variadic parameter must be last")
 	reasons = codeNamespace(name, gaps)
 	result = Transform(name, function, tuple(parameters), compileShape(output), tuple(reasons.members.values()), tuple(freeze(item) for item in examples))
+	existing = REGISTRY.get(name)
+	if (isinstance(existing, Transform) and existing.function is function and existing.inputs == result.inputs
+		and existing.output == result.output and existing.gaps == result.gaps and jsonEqual(thaw(existing.examples), thaw(result.examples))):
+		return existing
 	return register(name, result)
 
 

@@ -342,8 +342,8 @@ it fails with a transient `Failure.Effect`, waiting `delay(attempt)` through
   the last effect. Traces are value-free and map onto the pipeline diagram.
 - When `env.record` is set, the runtime journals each performed effect:
   `{index, strand, seq, operation, arguments, result | failure | cancelled, attempt}`.
-  It also journals explicit `race` decisions (below). `index` is the order of
-  journal emission: effect completion or race selection/cancellation. It is
+  It also journals `race` decisions and competing `join` failures (below).
+  `index` is the order of journal emission, not the order of invocation. It is
   informational only, never a replay matching or winner-selection key. A journal
   is a JSON array and valid `env.replay` input; replay never calls host operations.
 - `env.record` is `true` or a function. A function receives each entry, detached,
@@ -401,12 +401,37 @@ in the program, not by completion order.
 - Replay answers each yielded effect with the entry for its `(strand, seq)`, after
   checking that `operation` and `arguments` are equal as JSON. A missing entry or a
   difference is the `Failure.Defect` `Runtime.ReplayMismatch`.
-- A recorded `failure` is raised again with its kind and code; a `cancelled` entry
-  marks a strand that lost a `race` or was cancelled by a sibling, and replay cancels
-  that strand at the same point. Race decisions, not effect completion order or
+- A recorded `failure` is raised again with its kind and code. `cancelled: true`
+  marks a cancelled effect, including a losing race participant or a sibling of a
+  failed operation. Replay cancels that strand at the same point. In a `join`,
+  sibling cancellation must not mask the failure that caused it.
+  Race decisions, not effect completion order or
   the presence of cancelled effects, determine the selected participant.
 - A journal fixture is valid for every language binding: strand ids, `seq` and
   arguments never depend on scheduling.
+
+### Competing join failures
+
+When multiple direct participants fail independently, the journal records
+which failure the live join propagated. The runtime emits the decision after
+draining the participants, only when at least two non-cancellation failures
+competed and the selected outcome was one of them.
+
+```json
+{"instruction": "join", "strand": "", "ordinal": 1,
+ "keys": ["Primary", "Mirror"], "failed": "Mirror"}
+```
+
+- Count every nonempty join, including the join inside `parallel`, from zero
+  per strand path. Successful joins consume an ordinal but emit no decision.
+  Join ordinals are independent of effect `seq` and race ordinals.
+- `keys` follows the same rules as for a race. `failed` names a direct
+  participant, never an effect or journal index. Replay checks the keys and
+  competing outcomes before propagating the selected failure. A mismatch
+  raises `Failure.Defect` `Runtime.ReplayMismatch`.
+- Older journals without this decision remain readable. If several failures
+  compete, replay can only select the first non-cancellation failure it sees;
+  the original selection cannot be reconstructed from effect entries.
 
 ### Race decisions
 
@@ -478,10 +503,12 @@ for them: `http({base, apis?, headers?, fetch | transport?, timeout?})` returns
 {status, data} ← yield env.RequestSend({method: GET, path: p"/clients/{Id}", api?, query?, headers?, body?})
 ```
 
-- `path` starts with `/` and is appended to the API's `base` URL; `api` selects
-  one of the named `apis` instead. `query` values are scalars or lists of them;
-  `body` is sent as JSON. `headers` add to the host's (an `authorization`
-  header, say); a host whose credentials expire passes its own `fetch`
+- `path` starts with `/` and is appended to the API's `base` URL; a string `api`
+  selects one of the named `apis` instead. `query` values are strings, numbers,
+  booleans or lists of them. Numbers use the same spelling as in configuration
+  identities; use a string to preserve an exact spelling. `body` is sent as JSON.
+  Request `headers` override host defaults case-insensitively. A host whose
+  credentials expire passes its own `fetch`
   (JavaScript) or `transport` (Python) instead. A malformed request is a
   `Failure.Contract`. A null `api` is the default one.
 - The result is the status and `data`: the parsed JSON body, the text of a

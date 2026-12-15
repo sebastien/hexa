@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .core import Gap, codeNamespace, freeze, register
+from .core import REGISTRY, Gap, codeNamespace, freeze, jsonEqual, register, thaw
 from .shape import Codec, CodecFamily, compileShape, errors
 
 # -----------------------------------------------------------------------------
@@ -84,8 +84,18 @@ def codec(name: str, *, source: object, canonical: object, parse=None, format=No
 	if params:
 		parameters = tuple((key, compileShape(value)) for key, value in params.items())
 		return register(name, CodecFamily(name, source, canonical, parse, format, gapMembers, lossMembers, parameters, frozenExamples))
-	return register(name, Codec(name, source, canonical, parse, format, gapMembers, lossMembers,
+	declaration = Codec(name, source, canonical, parse, format, gapMembers, lossMembers,
 		table=freeze(map) if map is not None else None, gapTable=freeze(gaps) if isinstance(gaps, dict) else None,
-		examples=frozenExamples))
+		examples=frozenExamples)
+	# Concrete codecs use identity equality; intern equivalent callback declarations here.
+	existing = REGISTRY.get(name)
+	if (map is None and isinstance(existing, Codec) and existing.table is None and existing.family is None
+		and existing.parse is parse and existing.format is format
+		and existing.source == source and existing.canonical == canonical
+		and existing.gaps == gapMembers and existing.losses == lossMembers
+		and existing.gapTable == declaration.gapTable
+		and jsonEqual(thaw(existing.examples), thaw(frozenExamples))):
+		return existing
+	return register(name, declaration)
 
 # EOF

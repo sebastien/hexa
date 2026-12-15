@@ -14,6 +14,18 @@ export const STAGES = new WeakMap();
 /** Associates a stage-facing environment with its runtime strand. */
 export const ENV_STRANDS = new WeakMap();
 
+// Follow inherited contracts only after namespace references have been bound.
+function contractShape(source, side) {
+	if (!STAGES.has(source)) return source;
+	const seen = new Set();
+	while (STAGES.has(source)) {
+		if (seen.has(source)) return null;
+		seen.add(source);
+		source = STAGES.get(source).contracts[side];
+	}
+	return source;
+}
+
 // -----------------------------------------------------------------------------
 //
 // HIGH-LEVEL API
@@ -22,7 +34,14 @@ export const ENV_STRANDS = new WeakMap();
 
 /** Wrap a generator as a callable stage with private metadata. */
 export function createStage(fn, combinator = "", details = {}) {
-	const metadata = { fn, combinator, name: null, input: null, output: null, explicit: false, ...details };
+	const metadata = {
+		fn, combinator, name: details.name ?? null,
+		contracts: { input: details.input ?? null, output: details.output ?? null },
+		explicitInput: details.explicitInput ?? false, explicitOutput: details.explicitOutput ?? false,
+		get explicit() { return this.explicitInput || this.explicitOutput; },
+		get input() { return contractShape(this.contracts.input, "input"); },
+		get output() { return contractShape(this.contracts.output, "output"); },
+	};
 	const result = function* (env, ...inputs) {
 		const strand = ENV_STRANDS.get(env);
 		const labels = [metadata.name, metadata.combinator !== metadata.name ? metadata.combinator : null].filter(Boolean);
@@ -31,11 +50,11 @@ export function createStage(fn, combinator = "", details = {}) {
 			// The outermost stage checks its input even when contract checks are off.
 			const boundary = strand && strand.stack.length === labels.length;
 			const checks = env.policy?.contracts ?? Checks.Boundary;
-			if (metadata.explicit && metadata.input && (boundary || checks !== Checks.Off)) check(inputs, metadata.input, Issue.Mismatch);
+			if (metadata.explicitInput && (boundary || checks !== Checks.Off)) check(inputs, metadata.input, Issue.Mismatch);
 			const iterator = metadata.fn(env, ...inputs);
 			if (!iterator || typeof iterator.next !== "function" || typeof iterator.throw !== "function" || iterator[Symbol.asyncIterator]) throw new Failure(Failure.Defect, Issue.Mismatch);
 			const value = yield* iterator;
-			if (metadata.explicit && metadata.output && checks !== Checks.Off && errors(value, metadata.output).length) throw new Failure(Failure.Defect, Issue.Mismatch);
+			if (metadata.explicitOutput && checks !== Checks.Off && errors(value, metadata.output).length) throw new Failure(Failure.Defect, Issue.Mismatch);
 			return value;
 		} catch (error) {
 			const failure = error instanceof Failure ? error : new Failure(Failure.Defect, Issue.Mismatch, { cause: error });
@@ -73,11 +92,13 @@ export function stage(...args) {
 	const contract = args.length > 1 ? args.shift() : {};
 	if (args.length !== 1) throw new TypeError("stage expects a generator");
 	const source = asStage(args[0]), previous = STAGES.get(source);
+	const input = Object.hasOwn(contract, "input"), output = Object.hasOwn(contract, "output");
 	const result = createStage(previous.fn, previous.combinator, {
-		...previous,
-		input: Object.hasOwn(contract, "input") ? compileShape(contract.input) : previous.input,
-		output: Object.hasOwn(contract, "output") ? compileShape(contract.output) : previous.output,
-		explicit: previous.explicit || Object.keys(contract).length > 0,
+		name: previous.name,
+		input: input ? compileShape(contract.input) : source,
+		output: output ? compileShape(contract.output) : source,
+		explicitInput: previous.explicitInput || input,
+		explicitOutput: previous.explicitOutput || output,
 	});
 	return name ? bindStage(result, name) : result;
 }

@@ -31,6 +31,7 @@ base URL is positional and the rest keywords: `http(base=None, *, apis=None,
 headers=None, transport=None, timeout=None)`. A `transport(method, url, headers,
 body, timeout)` takes the body as bytes and `timeout` in seconds, returns
 `(status, reason, headers, body bytes)`, and is plain (run in a thread) or `async`.
+The transport receives request header names in lowercase.
 
 Import canonical names unchanged; never rename on import. Configure linters to
 allow PascalCase functions and camelCase arguments in pipeline modules (e.g. ruff

@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from hexa.combinators import backoff
@@ -20,6 +21,9 @@ from hexa.shapes import Failure
 # DEFINITIONS
 #
 # -----------------------------------------------------------------------------
+
+
+FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "http-parity.json").read_text())
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -89,6 +93,17 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(await run(env, Send, {"path": "/empty"}), {"status": 204, "data": None})
 		self.assertEqual((await run(http(apis={"crm": self.base}), Send, {"api": "crm", "path": "/clients/7"}))["status"], 200)
 		self.assertEqual((await run(env, Send, {"api": None, "path": "/clients/7"}))["status"], 200)
+
+	async def test_transport_receives_canonical_query_and_case_insensitive_header_overrides(self):
+		calls = []
+		def send(method, url, headers, body, timeout):
+			calls.append((url, headers))
+			return 204, "No Content", {}, b""
+		env = http(self.base, headers={"Authorization": "default", "Content-Type": "application/default"}, transport=send)
+		await run(env, Send, {"method": "POST", "path": "/echo", "query": FIXTURE["query"], "body": {},
+			"headers": {"authorization": "override", "content-type": "application/custom"}})
+		self.assertEqual(calls, [(self.base + "echo" + FIXTURE["search"],
+			{"accept": "application/json", "authorization": "override", "content-type": "application/custom"})])
 
 	async def test_an_error_status_is_a_coded_effect_failure_whose_message_the_journal_keeps(self):
 		journal = []
@@ -174,10 +189,11 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
 		self.assertIs(caught.exception.kind, Failure.Cancel)
 
 	async def test_malformed_requests_and_unreadable_json_fail(self):
-		for request in ({"path": "clients/7"}, {"method": "TRACE", "path": "/clients/7"}, {"api": "other", "path": "/clients/7"}, {"path": "/x", "query": {"a": {"b": 1}}}):
-			with self.subTest(request=request), self.assertRaises(Failure) as caught:
-				await run(http(self.base), Send, request)
-			self.assertIs(caught.exception.kind, Failure.Contract)
+		for request in FIXTURE["invalid"]:
+			with self.subTest(request=request):
+				with self.assertRaises(Failure) as caught:
+					await run(http(self.base, apis={"1": self.base}), Send, request)
+				self.assertIs(caught.exception.kind, Failure.Contract)
 		with self.assertRaises(Failure) as caught:
 			await run(http(self.base), Send, {"path": "/broken"})
 		self.assertEqual((caught.exception.kind, caught.exception.code, caught.exception.transient), (Failure.Effect, Request.Unreadable, False))

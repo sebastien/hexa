@@ -2,10 +2,11 @@
 
 import { expect, test } from "bun:test";
 
-import { Failure, Gap, Int, Issue, Text, capture, codes, decode, derive, either, encode, optional, slots, tolerant, transform } from "hexa/shapes.js";
+import { Any, Failure, Gap, Int, Issue, Text, capture, codes, decode, derive, either, encode, optional, slots, tolerant, transform } from "hexa/shapes.js";
 import * as combinators from "hexa/combinators.js";
 import { Policy, admit, always, bound, choose, collect, each, fold, guard, lift, otherwise, pipe, project, recover, stage, stages, tap, when } from "hexa/combinators.js";
-import { Checks, Ledger, Runtime, report, run } from "hexa/runtime.js";
+import { Checks, Ledger, Runtime, inert, join, race, report, run } from "hexa/runtime.js";
+import { STAGES } from "../../src/js/hexa/stage.js";
 
 const Reason = codes("JsCombinator", "Missing", "Denied");
 const Fields = slots("JsCombinatorFields", { Id: Int, Name: Text });
@@ -71,6 +72,31 @@ test("handwritten stage methods delegate through the resolved namespace", async 
 	expect(() => stages(() => ({ JsNotDifferent: Different }))).toThrow("Runtime.StageRenamed");
 });
 
+test("late contracts constrain direct and composed substitutes", async () => {
+	const Flow = stages(S => ({
+		JsDirect: recover(S.JsTypedMissing, Policy.Substitute("bad")),
+		JsNested: recover(stage(pipe(S.JsAlias)), Policy.Substitute("bad")),
+		JsAlias: pipe(lift(value => value), S.JsTypedMissing),
+		JsTypedMissing: stage({ output: Int }, function* () { throw new Gap(Reason.Missing); }),
+	}));
+	for (const item of [Flow.JsDirect, Flow.JsNested]) {
+		expect((await failed(run({}, item, 1))).kind).toBe(Failure.Defect);
+	}
+	expect(await run({}, recover(Flow.JsAlias, Policy.Substitute(1)), 0)).toBe(1);
+	const checked = stage({ output: null }, lift(value => value));
+	expect(await run({}, checked, null)).toBe(null);
+	expect((await failed(run({}, checked, 1))).kind).toBe(Failure.Defect);
+});
+
+test("inert selection and concurrent containers", () => {
+	expect(combinators.select("*")(inert({}), [7]).next().value).toEqual([{ value: 7, location: "/0" }]);
+	for (const make of [join, race]) {
+		expect(() => make(new Set())).toThrow(TypeError);
+		const items = [{}], instruction = make(items);
+		expect(instruction.items[0]).toBe(items.pop());
+	}
+});
+
 test("drop, abort, substitute and fallback apply only to recoverable failures", async () => {
 	function* Item(env, value) { if (value < 0) throw new Gap(Reason.Missing); return value * 2; }
 	expect(await run({}, collect(each(Item, Policy.Drop)), [1, -1, 2])).toEqual({
@@ -123,6 +149,11 @@ test("contracts check entry inputs and classify bad outputs as defects", async (
 
 test("routing, admission and budget checks compose", async () => {
 	const routing = choose(when(Int, lift(value => value + 1)), otherwise(lift(() => "other")));
+	expect(STAGES.get(routing).input).toBe(Any);
+	const identity = lift(value => value), restricted = choose(when(Int, identity), when(Text, identity));
+	expect(STAGES.get(restricted).input).toEqual(either(Int, Text));
+	expect(await run({}, stage({ output: Int }, restricted), 2)).toBe(2);
+	expect((await failed(run({}, stage({ output: Int }, restricted), null))).kind).toBe(Failure.Shape);
 	expect(await run({}, routing, 2)).toBe(3);
 	expect(await run({}, routing, "x")).toBe("other");
 	expect(() => when(Fields.Id, routing)).toThrow(TypeError);
@@ -130,6 +161,11 @@ test("routing, admission and budget checks compose", async () => {
 	const result = await run({}, collect(admit([value => value > 0, Reason.Denied])), [1, -1]);
 	expect(result.value).toEqual({ Admitted: [1], Rejected: [{ value: -1, reason: "JsCombinator.Denied" }] });
 	expect((await failed(run({ policy: { maxGaps: 1 } }, bound("maxGaps", value => value.length), [1, 2]))).kind).toBe(Failure.Budget);
+	for (const key of ["missingLimit", "constructor", "contracts"]) {
+		const error = await failed(run({}, bound(key, value => value.length), []));
+		expect(error.kind).toBe(Failure.Defect);
+		expect(error.code).toBe(Issue.Mismatch);
+	}
 });
 
 test("fold accumulators are run-local and tap works on detached data", async () => {

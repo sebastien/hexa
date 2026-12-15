@@ -6,6 +6,7 @@
 
 A failed request is a `Failure.Effect` with a `Request` code, transient when a retry may succeed; its message
 (method, URL, status and the start of the body) is the failure's cause, which the journal keeps.
+URLs, query strings and response bodies may contain sensitive information; protect journal storage accordingly.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import urllib.request
 from collections.abc import Callable, Mapping
 from urllib.parse import quote_plus
 
-from .core import Failure, Issue
+from .core import Failure, Issue, jsonLiteral
 from .shape import codes
 
 # -----------------------------------------------------------------------------
@@ -69,30 +70,29 @@ def isScalar(value) -> bool:
 
 def formText(value) -> str:
 	"""A query value as JavaScript's `String` spells it, form-encoded as `URLSearchParams` encodes it."""
-	if isinstance(value, bool):
-		value = "true" if value else "false"
-	elif isinstance(value, float) and value.is_integer():
-		value = str(int(value))
-	return quote_plus(str(value), safe="*").replace("~", "%7E")
+	text = value if isinstance(value, str) else jsonLiteral(value)
+	return quote_plus(text, safe="*").replace("~", "%7E")
 
 
 def prepare(request: object, bases: Mapping[str, str], defaults: Mapping[str, str]) -> tuple[str, str, dict, bytes | None]:
 	"""Check a request and resolve its URL, headers and body; a malformed request is the stage's contract failure."""
 	request = request if isinstance(request, dict) else {}
 	method, path, query, headers = request.get("method", "GET"), request.get("path"), request.get("query", {}), request.get("headers", {})
-	base = bases.get("" if request.get("api") is None else request["api"])
+	api = request.get("api")
+	if not isinstance(method, str) or (api is not None and not isinstance(api, str)):
+		raise Failure(Failure.Contract, Issue.Mismatch)
+	base = bases.get("" if api is None else api)
 	if (method not in METHODS or not isinstance(path, str) or not path.startswith("/") or not isinstance(base, str)
 		or not isinstance(query, dict) or not isinstance(headers, dict) or any(not isinstance(value, str) for value in headers.values())
 		or any(not (isScalar(value) or isinstance(value, list) and all(map(isScalar, value))) for value in query.values())):
 		raise Failure(Failure.Contract, Issue.Mismatch)
 	encoded = "&".join(f"{formText(key)}={formText(item)}" for key, value in query.items() for item in (value if isinstance(value, list) else [value]))
 	url = base.rstrip("/") + path + (("&" if "?" in path else "?") + encoded if encoded else "")
-	sent = {"accept": "application/json", **defaults, **headers}
+	sent = {"accept": "application/json", **defaults, **{key.lower(): value for key, value in headers.items()}}
 	body = None
 	if "body" in request:
 		body = json.dumps(request["body"], ensure_ascii=False, separators=(",", ":")).encode()
-		if not any(key.lower() == "content-type" for key in sent):
-			sent["content-type"] = "application/json"
+		sent.setdefault("content-type", "application/json")
 	return method, url, sent, body
 
 
@@ -121,7 +121,7 @@ def http(base: str | None = None, *, apis: Mapping[str, str] | None = None, head
 	"""Operations for an environment: `{"RequestSend": ...}`.
 
 	- `base`: the API's URL; `apis` names further APIs, which a request selects with `api`;
-	- `headers`: sent with every request (a request's own `headers` override them);
+	- `headers`: sent with every request (a request's own `headers` override them, case-insensitively);
 	- `transport`: sends a request, plain (run in a thread) or `async`; the default uses `urllib` (see `urllibTransport`);
 	- `timeout`: milliseconds until the request wait times out as `Request.Timeout`, or `None` for no deadline.
 
@@ -138,7 +138,7 @@ def http(base: str | None = None, *, apis: Mapping[str, str] | None = None, head
 	if any(not isinstance(value, str) for value in bases.values()):
 		raise TypeError("http expects base URLs")
 	send = transport or urllibTransport
-	defaults = dict(headers or {})
+	defaults = {key.lower(): value for key, value in (headers or {}).items()}
 
 	async def RequestSend(request, context):
 		method, url, sent, body = prepare(request, bases, defaults)

@@ -13,6 +13,7 @@ from hexa.shapes import (
 	slot, slots, tolerant, transform, where,
 )
 from hexa.runtime import Runtime
+from hexa.template import compileTemplate, outputShape
 
 # -----------------------------------------------------------------------------
 #
@@ -100,6 +101,39 @@ class ShapeTests(unittest.TestCase):
 		with self.assertRaises(TypeError):
 			capture([{"a": "a", "b": "b"}], [{"a": gather(TestSlots.Items), "b": gather(TestSlots.Items)}])
 
+	def test_collection_joins_and_nested_rests(self):
+		items = TestSlots.Items
+		for gathered in ([items], Tuple(rest(items))):
+			shape = {"whole": items, "parts": gathered}
+			joined = capture({"whole": ["a"], "parts": ["a"]}, shape)
+			self.assertEqual(evidence(joined, items)["location"], "/whole")
+			for parts in ([], ["b"]):
+				self.assertEqual(errors({"whole": ["a"], "parts": parts}, shape),
+					[{"code": Issue.CaptureConflict, "path": ["parts"]}])
+			self.assertEqual(errors({"parts": ["a"], "whole": []}, {"parts": gathered, "whole": items}),
+				[{"code": Issue.CaptureConflict, "path": ["whole"]}])
+		rows = [Tuple(Int, rest(items), Int)]
+		joined = capture([[1, "a", 2], [3, 4], [5, "b", "c", 6]], rows)
+		self.assertEqual(joined[items], ["a", "b", "c"])
+		self.assertEqual(evidence(joined, items)["location"], ["/0/1", "/2/1", "/2/2"])
+		self.assertEqual(capture([], rows)[items], [])
+		joined = capture({"whole": ["x"], "parts": ["a", 3, "b"]}, {"whole": items, "parts": [tolerant(gather(items))]})
+		self.assertEqual(joined[items], ["x"])
+		self.assertEqual(evidence(joined, items)["location"], "/whole")
+
+	def test_nested_templates_and_parsed_collections(self):
+		self.assertEqual(expand([[1, 2]], {}), ([[1, 2]], []))
+		self.assertEqual(expand([{"values": []}], {}), ([{"values": []}], []))
+		items = TestSlots.Items
+		table = codec("ShapeItemText", source=Text, canonical=Text, map={"A": "a"})
+		template = {"codes": parsed(items)}
+		output = outputShape(compileTemplate(template))
+		value, holes = expand(template, capture(["a"], [items @ table]))
+		self.assertEqual((value, holes), ({"codes": ["ShapeItemText"]}, []))
+		self.assertEqual(errors(value, output), [])
+		self.assertEqual(errors({"codes": "WholeList"}, output), [])
+		self.assertTrue(errors({"codes": [1]}, output))
+
 	def test_codecs_and_evidence(self):
 		country = codec("ShapeCountry", source=Text, canonical=Text, map={"NZ": ["New Zealand", "Aotearoa"]}, gaps={"Unknown": "NotStated"})
 		captures = capture("Aotearoa", TestSlots.Country @ country)
@@ -167,6 +201,17 @@ class ShapeTests(unittest.TestCase):
 		self.assertEqual(expand(derive(joined, "a", "b", "c"), {})[0], "a/b/c")
 		self.assertEqual(expand(derive(joined), {})[0], "")
 
+	def test_transform_identity(self):
+		def identity(value):
+			return value
+		def declare(fn, example):
+			return transform("ShapeIdentity", fn, inputs=[Any], output=Any, examples=[{"input": [example], "output": example}])
+		self.assertIs(declare(identity, 1), declare(identity, 1.0))
+		for fn, value in ((lambda value: value, 1), (identity, True)):
+			with self.assertRaises(Failure) as caught:
+				declare(fn, value)
+			self.assertIs(caught.exception.code, Runtime.NameRedeclared)
+
 	def test_union_transaction(self):
 		bad = slots("ShapeUnion", First=Text, Second=Text)
 		captures = capture({"a": "ok", "b": 1}, either({"a": bad.First, "b": Text}, {"a": bad.Second, "b": Int}))
@@ -200,6 +245,11 @@ class ShapeTests(unittest.TestCase):
 		self.assertEqual(captures[TestSlots.Id], 42)
 		self.assertEqual(evidence(captures, TestSlots.Id)["codec"], integerText.name)
 		self.assertTrue(errors("extra/Ada-42", pattern("Ada-{Id}")))
+		date = DatePattern("YYYY:MM:DD")
+		self.assertEqual(capture("2026:09:15", pattern("{Date:" + date.name + "}"))["Date"], "2026-09-15")
+		for source in ("{Name:}", "{Name:DecimalText:}", "{Name::ignored}"):
+			with self.assertRaises(ValueError):
+				pattern(source)
 
 	def test_selectors(self):
 		values = {"parents": [{"id": 3, "children": ["a", "b"]}]}
@@ -207,6 +257,10 @@ class ShapeTests(unittest.TestCase):
 		self.assertEqual([item["location"] for item in selected], ["/parents/0/children/0", "/parents/0/children/1"])
 		self.assertEqual(selected[0]["captures"][TestSlots.Id], 3)
 		self.assertEqual(matches({"items": []}, "items/*"), [])
+		self.assertEqual(matches([], "*/{id:$ShapeTestSlots.Id}"), [])
+		for selector in ("*/{id:$ShapeTestUnknown.Id}", "*/{id:$ShapeTestSlots.Id:$extra}"):
+			with self.assertRaises(ValueError):
+				matches([], selector)
 		with self.assertRaises(Gap):
 			matches({}, "items/*")
 		self.assertEqual(matches({"a/b": {"~": [1]}}, "a~1b/~0/*")[0]["location"], "/a~1b/~0/0")

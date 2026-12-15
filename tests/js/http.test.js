@@ -1,6 +1,7 @@
 /** Module: http.test — `RequestSend` over HTTP, journals of successful runs and failure details. */
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import fixture from "../fixtures/http-parity.json";
 
 import { Failure } from "hexa/shapes.js";
 import { backoff } from "hexa/combinators.js";
@@ -48,6 +49,7 @@ test("a request reaches the API with its query and headers and returns the statu
 
 test("request headers override defaults regardless of casing", async () => {
 	const env = http({ base, headers: { Authorization: "default", "Content-Type": "application/default" } });
+	expect((await run(env, Send, { path: "/clients/7", query: fixture.query })).data.query).toBe(fixture.search);
 	expect((await run(env, Send, { path: "/clients/7", headers: { authorization: "override" } })).data.auth).toBe("override");
 	expect((await run(env, Send, { method: "POST", path: "/echo", headers: { "content-type": "application/custom" }, body: {} })).data.type).toBe("application/custom");
 });
@@ -114,8 +116,8 @@ test("a timeout is a transient effect failure, and cancelling the run aborts the
 });
 
 test("malformed requests and unreadable JSON fail", async () => {
-	for (const request of [{ path: "clients/7" }, { method: "TRACE", path: "/clients/7" }, { api: "other", path: "/clients/7" }, { path: "/x", query: { a: { b: 1 } } }]) {
-		expect((await failed(run(http({ base }), Send, request))).kind).toBe(Failure.Contract);
+	for (const request of fixture.invalid) {
+		expect((await failed(run(http({ base, apis: { "1": base } }), Send, request))).kind).toBe(Failure.Contract);
 	}
 	const broken = await failed(run(http({ base }), Send, { path: "/broken" }));
 	expect([broken.kind, broken.code, broken.transient]).toEqual([Failure.Effect, Request.Unreadable, false]);

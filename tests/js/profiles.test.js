@@ -2,7 +2,7 @@
 
 import { expect, test } from "bun:test";
 
-import { DateOnly, DatePattern, DateTime, Failure, Int, Issue, Positive, Profile, SelectionRequest, Text, capture, decode, describe, either, encode, loose, profile, refine, slots } from "hexa/shapes.js";
+import { DateOnly, DatePattern, DateTime, Failure, Int, Issue, Positive, Profile, SelectionRequest, Text, capture, decode, describe, either, encode, loose, profile, refine, slot, slots } from "hexa/shapes.js";
 import { pipe, plan, validate } from "hexa/combinators.js";
 import { run } from "hexa/runtime.js";
 
@@ -74,6 +74,19 @@ test("all forbidden references are collected without disclosing the registry", (
 	expect(Hidden.Secret.name).toBe("JsProfileHidden.Secret");
 });
 
+test("a namespace admits only actual members", () => {
+	const other = slot("JsProfileFields.Other", Text);
+	expect(Object.hasOwn(describe(Caller).slots, other.name)).toBe(false);
+	expect(refused(encode(other)).code).toBe(Profile.Forbidden);
+	expect(decode(encode(other), profile("ExplicitOther", { slots: [other] }))).toBe(other);
+});
+
+test("registered profile equality distinguishes booleans from numbers", () => {
+	const encoded = encode(profile("NumericBudget", { budgets: { maxDepth: 1 } }));
+	encoded.$profile.budgets.maxDepth = true;
+	expect(() => decode(encoded)).toThrow("Issue.Mismatch");
+});
+
 test("permissions precede construction and profile budgets apply", () => {
 	expect(refused({ $loose: "$Text" }).code).toBe(Issue.Mismatch);
 	expect(refused(Object.fromEntries(Array.from({ length: 150 }, (_, index) => [index, "$Text"]))).code).toBe(Profile.Exceeded);
@@ -126,6 +139,13 @@ test("selection plans retain catalog order while adding transitive dependencies"
 	const result = await prepare(request, {}, catalog);
 	expect(result.steps).toEqual(["ClientsRetrieve", "Independent", "Middle", "MortgageRetrieve"].map(step => ({ step })));
 	expect(result.allow).toEqual(["client_read", "independent_read", "middle_read", "mortgage_read"]);
+});
+
+test("selection plans retain explicitly declared capabilities", async () => {
+	const catalog = { ...CATALOG, steps: { MortgageRetrieve: { capability: "" }, ClientsRetrieve: {} } };
+	const request = { version: 1, selections: { People: { from: "Clients", attributes: ["GivenNames"] } } };
+	expect((await prepare(request, {}, catalog)).allow).toEqual([""]);
+	expect((await failure(prepare(request, { allow: [] }, catalog))).code).toBe(Profile.Forbidden);
 });
 
 test("selection plans reject missing dependencies as defects", async () => {

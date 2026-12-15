@@ -40,9 +40,12 @@ def decimalParse(value: str | int | float) -> str:
 		raise Gap(DecimalText.Invalid)
 	sign, whole, fraction, exponent = found.groups()
 	fraction = fraction or ""
-	if exponent and len(exponent.lstrip("+-0")) > 6:
+	# Convert only significant digits, even when the exponent has thousands of leading zeros.
+	magnitude = (exponent or "").lstrip("+-0")
+	if len(magnitude) > 6:
 		raise Gap(DecimalText.Invalid)
-	shift = int(exponent or 0) - len(fraction)
+	power = int(magnitude or "0")
+	shift = (-power if exponent and exponent.startswith("-") else power) - len(fraction)
 	if abs(shift) > 100000:
 		raise Gap(DecimalText.Invalid)
 	digits = (whole + fraction).lstrip("0") or "0"

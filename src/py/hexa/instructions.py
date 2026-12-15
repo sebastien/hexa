@@ -106,14 +106,20 @@ def ledger() -> LedgerRead:
 	return LedgerRead()
 
 
+def copyItems(items):
+	if type(items) not in (list, dict):
+		raise TypeError("join/race requires list or struct")
+	return items.copy()
+
+
 def join(items: list | dict) -> Join:
 	"""Describe concurrent work whose results retain input structure."""
-	return Join(items.copy())
+	return Join(copyItems(items))
 
 
 def race(items: list | dict) -> Race:
 	"""Describe alternatives, returning only the first completed result."""
-	return Race(items.copy())
+	return Race(copyItems(items))
 
 
 def fork(stage: object, *inputs: object) -> Fork:

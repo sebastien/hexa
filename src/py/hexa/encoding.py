@@ -5,9 +5,9 @@ from __future__ import annotations
 from copy import deepcopy
 
 from .codec import codec
-from .core import LIMITS, REGISTRY, Constructor, Failure, Issue, Member, Namespace, Profile, Runtime, thaw, validateData
+from .core import LIMITS, REGISTRY, Constructor, Failure, Issue, Member, Namespace, Profile, Runtime, jsonEqual, thaw, validateData
 from . import profile as profiles
-from .profile import CONSTRUCTOR_NAMES, ProfileDefinition, RequestFormat, admitData, permissionIssues
+from .profile import CONSTRUCTOR_BY_NAME, ProfileDefinition, RequestFormat, admitData, permissionIssues
 from .shape import Codec, CodecFamily, Constraint, Shape, Slot, Tuple, compileShape, either, gather, optional, parsed, pattern, refine, rest, tolerant, via
 from .template import Transform, compileTemplate, derive
 
@@ -22,6 +22,7 @@ __all__ = ["encode", "decode", "describe"]
 # NOTE: `$` keys accepted next to each operator in an encoded object.
 OPERATOR_OPTIONS = {"$": {"via", "optional", "arguments", "value", "stage"}, "$refine": {"constraints"}, "$derive": {"arguments"}}
 UNARY_OPERATORS = {"$pattern": pattern, "$tolerant": tolerant, "$gather": gather, "$parsed": parsed, "$rest": rest}
+PROFILE_TERMS = ("types", "slots", "constraints", "derivations", "codecs")
 
 # -----------------------------------------------------------------------------
 #
@@ -70,7 +71,7 @@ def encodeProfile(value):
 	definition = {"name": value.name}
 	if value.constructors:
 		definition["constructors"] = list(value.constructors)
-	for key in ("types", "slots", "constraints", "derivations", "codecs"):
+	for key in PROFILE_TERMS:
 		items = getattr(value, key)
 		if items:
 			definition[key] = ["$" + (item.args[0] if key == "types" else item.name) for item in items]
@@ -171,6 +172,8 @@ def decode(value: object, profile: ProfileDefinition | None = None, *, registry:
 		validateData(value, maxDepth=maxDepth, maxNodes=maxNodes, maxBytes=maxBytes)
 
 	def resolve(name):
+		if not isinstance(name, str):
+			raise Failure(Failure.Contract, Issue.Mismatch)
 		if name not in catalog:
 			raise Failure(Failure.Contract, Runtime.MemberUnknown)
 		return catalog[name]
@@ -192,7 +195,7 @@ def decode(value: object, profile: ProfileDefinition | None = None, *, registry:
 				raise Failure(Failure.Contract, Issue.Mismatch)
 			return result(item["value"]) if "value" in item else result(resolve(item["stage"]))
 		if "arguments" in item:
-			if not isinstance(result, CodecFamily):
+			if not isinstance(result, CodecFamily) or not isinstance(item["arguments"], list):
 				raise Failure(Failure.Contract, Issue.Mismatch)
 			result = result(*item["arguments"])
 		if "via" in item:
@@ -206,11 +209,13 @@ def decode(value: object, profile: ProfileDefinition | None = None, *, registry:
 		name = definition["name"]
 		if name in catalog:
 			result = catalog[name]
-			if not isinstance(result, (Codec, CodecFamily)) or encode(result) != item:
+			if not isinstance(result, (Codec, CodecFamily)) or not jsonEqual(encode(result), item):
 				raise Failure(Failure.Contract, Issue.Mismatch)
 			return result
 		if "map" not in definition:
 			raise Failure(Failure.Contract, Runtime.MemberUnknown)
+		if not isinstance(definition["map"], dict) or not isinstance(definition.get("gaps", {}), dict) or not isinstance(definition.get("examples", []), list):
+			raise Failure(Failure.Contract, Issue.Mismatch)
 		return codec(name, source=visit(definition["source"]), canonical=visit(definition["canonical"]), map=definition["map"], gaps=definition.get("gaps", {}), examples=definition.get("examples", ()))
 
 	def visitProfile(item):
@@ -218,24 +223,26 @@ def decode(value: object, profile: ProfileDefinition | None = None, *, registry:
 		name = definition["name"]
 		if name in catalog:
 			result = catalog[name]
-			if not isinstance(result, ProfileDefinition) or encode(result) != item:
+			if not isinstance(result, ProfileDefinition) or not jsonEqual(encode(result), item):
 				raise Failure(Failure.Contract, Issue.Mismatch)
 			return result
-		if set(definition) - {"name", "constructors", "types", "shapes", "slots", "constraints", "derivations", "codecs", "requests", "budgets"}:
+		if set(definition) - {"name", "constructors", "shapes", *PROFILE_TERMS, "requests", "budgets"}:
 			raise Failure(Failure.Contract, Issue.Unexpected)
-		references = {key: [visit(child) for child in definition.get(key, [])] for key in ("types", "slots", "constraints", "derivations", "codecs")}
-		shapes = {}
-		for child in definition.get("shapes", []):
-			if not isinstance(child, str) or not child.startswith("$"):
+		if any(not isinstance(definition.get(key, {}), dict) for key in ("requests", "budgets")) or not isinstance(definition.get("constructors", []), list):
+			raise Failure(Failure.Contract, Issue.Mismatch)
+		for key in (*PROFILE_TERMS, "shapes"):
+			items = definition.get(key, [])
+			if not isinstance(items, list) or any(not isinstance(child, str) or not child.startswith("$") for child in items):
 				raise Failure(Failure.Contract, Issue.Mismatch)
-			shapes[child[1:]] = resolve(child[1:])
+		references = {key: [resolve(child[1:]) for child in definition.get(key, [])] for key in PROFILE_TERMS}
+		shapes = {child[1:]: resolve(child[1:]) for child in definition.get("shapes", [])}
 		requests = {}
 		for key, options in definition.get("requests", {}).items():
 			format = resolve(key)
 			if not isinstance(format, RequestFormat):
 				raise Failure(Failure.Contract, Issue.Mismatch)
 			requests[format] = options
-		constructors = [CONSTRUCTOR_NAMES[child] for child in definition.get("constructors", [])]
+		constructors = [CONSTRUCTOR_BY_NAME[child] for child in definition.get("constructors", [])]
 		# NOTE: `decode`'s `profile` parameter shadows the declaration function here.
 		return profiles.profile(name, constructors=constructors, shapes=shapes, requests=requests, budgets=definition.get("budgets"), **references)
 
@@ -261,6 +268,14 @@ def decode(value: object, profile: ProfileDefinition | None = None, *, registry:
 		if set(item) - {operator} - OPERATOR_OPTIONS.get(operator, set()):
 			raise Failure(Failure.Contract, Issue.Unexpected)
 		argument = item[operator]
+		if operator in ("$codec", "$profile") and (not isinstance(argument, dict) or not isinstance(argument.get("name"), str)):
+			raise Failure(Failure.Contract, Issue.Mismatch)
+		if operator in ("$tuple", "$either") and not isinstance(argument, list):
+			raise Failure(Failure.Contract, Issue.Mismatch)
+		if operator == "$refine" and not isinstance(item.get("constraints"), list):
+			raise Failure(Failure.Contract, Issue.Mismatch)
+		if operator == "$derive" and not isinstance(item.get("arguments"), list):
+			raise Failure(Failure.Contract, Issue.Mismatch)
 		if operator == "$":
 			return visitReference(item)
 		if operator == "$codec":

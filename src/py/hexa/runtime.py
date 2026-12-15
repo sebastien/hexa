@@ -108,7 +108,7 @@ def environmentSnapshot(environment):
 
 
 def replayIndex(replay):
-	"""Index effect positions and race decisions in separate identity domains."""
+	"""Index effects, races and failed joins in separate identity domains."""
 	if replay is None:
 		return None
 	replay = deepcopy(replay)
@@ -121,21 +121,27 @@ def replayIndex(replay):
 			raise Failure(Failure.Contract, Runtime.ReplayMismatch)
 		if "instruction" in entry:
 			keys = entry.get("keys")
-			if entry["instruction"] != "race" or type(entry.get("ordinal")) is not int or entry["ordinal"] < 0 or not isinstance(keys, list) or not keys:
+			instruction = entry["instruction"]
+			if instruction not in ("race", "join") or type(entry.get("ordinal")) is not int or entry["ordinal"] < 0 or not isinstance(keys, list) or not keys:
 				raise Failure(Failure.Contract, Runtime.ReplayMismatch)
 			structKeys = all(type(key) is str and not key.startswith("@") for key in keys)
 			listKeys = all(type(key) is int for key in keys) and keys == list(range(len(keys)))
 			if not (structKeys or listKeys) or len(set(keys)) != len(keys):
 				raise Failure(Failure.Contract, Runtime.ReplayMismatch)
-			if ("winner" in entry) == ("cancelled" in entry) or ("cancelled" in entry and entry["cancelled"] is not True):
+			field = "winner" if instruction == "race" else "failed"
+			if instruction == "join" and ("cancelled" in entry or len(keys) < 2):
 				raise Failure(Failure.Contract, Runtime.ReplayMismatch)
-			if "winner" in entry and not any(jsonEqual(entry["winner"], key) for key in keys):
+			if (field in entry) == ("cancelled" in entry) or ("cancelled" in entry and entry["cancelled"] is not True):
 				raise Failure(Failure.Contract, Runtime.ReplayMismatch)
-			if entry.keys() - {"index", "instruction", "strand", "ordinal", "keys", "winner", "cancelled"}:
+			if field in entry and not any(jsonEqual(entry[field], key) for key in keys):
 				raise Failure(Failure.Contract, Runtime.ReplayMismatch)
-			key = entry["strand"], "race", entry["ordinal"]
+			if entry.keys() - {"index", "instruction", "strand", "ordinal", "keys", field, "cancelled"}:
+				raise Failure(Failure.Contract, Runtime.ReplayMismatch)
+			key = entry["strand"], instruction, entry["ordinal"]
 		else:
 			if type(entry.get("seq")) is not int or entry["seq"] < 0 or sum(key in entry for key in ("result", "failure", "cancelled")) != 1:
+				raise Failure(Failure.Contract, Runtime.ReplayMismatch)
+			if ("cancelled" in entry and entry["cancelled"] is not True) or ("failure" in entry and not isinstance(entry["failure"], dict)):
 				raise Failure(Failure.Contract, Runtime.ReplayMismatch)
 			key = entry["strand"], "effect", entry["seq"]
 		if key in result:
@@ -187,7 +193,7 @@ class Run:
 		self.origins = {}
 		self.sequences = {}
 		self.forks = {}
-		self.races = {}
+		self.decisions = {"race": {}, "join": {}}
 		self.active = set()
 		self.ledgerKeys = set()
 		self.completions = 0
@@ -216,13 +222,15 @@ class Run:
 					# A failing sink must not replace the outcome in flight: it is dropped and fails the run at its end.
 					self.sink, self.sinkError = None, error
 
-	def raceDecision(self, strand, keys):
-		"""Allocate a race ordinal and validate its recorded participant keys on replay."""
-		entry = {"instruction": "race", "strand": strand.id, "ordinal": self.nextIndex(self.races, strand), "keys": keys}
+	def decision(self, strand, instruction, keys):
+		"""Race decisions are required; only competing join failures need a decision."""
+		entry = {"instruction": instruction, "strand": strand.id, "ordinal": self.nextIndex(self.decisions[instruction], strand), "keys": keys}
 		recorded = None
 		if self.replay is not None:
-			key = strand.id, "race", entry["ordinal"]
+			key = strand.id, instruction, entry["ordinal"]
 			recorded = self.replay.get(key)
+			if recorded is None and instruction == "join":
+				return entry, None
 			if recorded is None or not jsonEqual(recorded["keys"], keys):
 				raise Failure(Failure.Defect, Runtime.ReplayMismatch)
 			self.usedReplay.add(key)
@@ -413,8 +421,17 @@ class Strand:
 			entry["cancelled"] = True
 			raise
 		except Failure as failure:
-			entry["failure"] = failureData(failure, detail=True)
+			if failure.kind is Failure.Cancel:
+				entry["cancelled"] = True
+			else:
+				entry["failure"] = failureData(failure, detail=True)
 			raise
+		except Exception as caught:
+			# A broken host classifier must still leave a replayable outcome.
+			failure = Failure(Failure.Defect, Issue.Mismatch)
+			failure.__cause__ = caught
+			entry["failure"] = failureData(failure, detail=True)
+			raise failure from caught
 		finally:
 			self.run.appendJournal(entry)
 
@@ -426,9 +443,9 @@ class Strand:
 		limit = defaults["attempts"]
 		for attempt in range(1, limit + 1):
 			try:
-				return await self.effectOnce(value, self.attempt if self.retryDepth else attempt)
+				return await self.effectOnce(value, attempt)
 			except Failure as failure:
-				if not retryable(failure) or (limit == 1 and self.retryDepth):
+				if not retryable(failure):
 					raise
 				if attempt == limit:
 					failure.exhausted = True
@@ -487,7 +504,7 @@ class Strand:
 		if len(set(inputHandles)) != len(inputHandles) or any(handle.owner is not self or handle.joined for handle in inputHandles):
 			raise Failure(Failure.Defect, Runtime.StrandUnjoined)
 		keys = [key for key, _ in pairs]
-		decision, recorded = self.run.raceDecision(self, keys) if untilFirst else (None, None)
+		decision, recorded = self.run.decision(self, "race" if untilFirst else "join", keys)
 		tasks, strands, handles = [], [], []
 		winner, firstError = None, None
 		async with asyncio.TaskGroup() as taskGroup:
@@ -514,8 +531,21 @@ class Strand:
 							decision["cancelled"] = True
 							firstError = asyncio.CancelledError()
 						self.run.appendJournal(decision)
+					elif recorded is not None:
+						failed = recorded["failed"]
+						firstError = tasks[keys.index(failed)].result().error
+						decision["failed"] = failed
 					else:
-						firstError = next((outcome.error for outcome in sorted((task.result() for task in tasks), key=lambda outcome: outcome.order) if outcome.error), None)
+						# Replay can finish a cancelled sibling before the failure that cancelled it.
+						for outcome in sorted((task.result() for task in tasks), key=lambda outcome: outcome.order):
+							error = outcome.error
+							if error is None:
+								continue
+							if isinstance(error, asyncio.CancelledError) or (isinstance(error, Failure) and error.kind is Failure.Cancel):
+								firstError = firstError or error
+								continue
+							firstError = error
+							break
 				else:
 					pending = set(tasks)
 					while pending:
@@ -528,6 +558,8 @@ class Strand:
 								self.run.appendJournal(decision)
 							if outcome.error:
 								firstError = outcome.error
+								if not untilFirst:
+									decision["failed"] = keys[tasks.index(task)]
 								break
 							if untilFirst:
 								break
@@ -549,6 +581,15 @@ class Strand:
 		# Merge after all children finish, in declaration order, even on failure.
 		for child in strands:
 			mergeEntries(self.entries, child.entries)
+		if not untilFirst and "failed" in decision:
+			# Ordinary sibling cancellations need no extra journal entry.
+			errors = (task.result().error for task in tasks)
+			failures = [error for error in errors if isinstance(error, Failure) and error.kind is not Failure.Cancel]
+			competing = len(failures) > 1 and firstError in failures
+			if recorded is not None and not competing:
+				raise Failure(Failure.Defect, Runtime.ReplayMismatch)
+			if competing:
+				self.run.appendJournal(decision)
 		for task in tasks:
 			outcome = task.result()
 			if isinstance(outcome.error, Failure) and outcome.error.code is Runtime.CloseYielded:

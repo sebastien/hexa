@@ -11,9 +11,9 @@ import { Transform, derive } from "./template.js";
 // -----------------------------------------------------------------------------
 
 /** Map constructor functions to their interchange names. */
-export const CONSTRUCTORS = new Map([[loose, "loose"], [Tuple, "tuple"], [rest, "rest"], [either, "either"], [refine, "refine"], [pattern, "pattern"], [tolerant, "tolerant"], [gather, "gather"], [parsed, "parsed"], [derive, "derive"]]);
+const NAME_BY_CONSTRUCTOR = new Map([[loose, "loose"], [Tuple, "tuple"], [rest, "rest"], [either, "either"], [refine, "refine"], [pattern, "pattern"], [tolerant, "tolerant"], [gather, "gather"], [parsed, "parsed"], [derive, "derive"]]);
 /** Map interchange names back to constructor functions. */
-export const CONSTRUCTOR_NAMES = new Map([...CONSTRUCTORS].map(([fn, name]) => [name, fn]));
+export const CONSTRUCTOR_BY_NAME = new Map([...NAME_BY_CONSTRUCTOR].map(([fn, name]) => [name, fn]));
 
 /** Defines the vocabulary and budgets allowed to a caller. */
 export class ProfileDefinition {
@@ -86,9 +86,10 @@ export function permissionIssues(value, definition, catalog = REGISTRY) {
 		if (!definition.constructors.includes(operator.slice(1))) { refuse([...path, operator]); return; }
 		if (operator === "$pattern") {
 			if (typeof item[operator] === "string") for (const found of item[operator].matchAll(/\{([^{}]+)\}/g)) {
-				const [slotName, codecName] = found[1].split(":");
+				const separator = found[1].indexOf(":");
+				const slotName = separator < 0 ? found[1] : found[1].slice(0, separator);
 				if (slotName.includes(".") || ["Location", "Origin"].includes(slotName)) name(slotName, [...path, operator]);
-				if (codecName) name(codecName, [...path, operator]);
+				if (separator >= 0) name(found[1].slice(separator + 1), [...path, operator]);
 			}
 			return;
 		}
@@ -114,7 +115,7 @@ export function request(name, { versions, options, validate, compile, gaps = [] 
 
 /** Register the exact vocabulary and budgets permitted to a caller. */
 export function profile(name, { constructors = [], types = [], shapes = {}, slots = [], constraints = [], derivations = [], codecs = [], requests = new Map(), budgets = {} } = {}) {
-	if (!NAME_RE.test(name) || constructors.some(item => !CONSTRUCTORS.has(item))) throw new TypeError("invalid profile");
+	if (!NAME_RE.test(name) || constructors.some(item => !NAME_BY_CONSTRUCTOR.has(item))) throw new TypeError("invalid profile");
 	if (types.some(item => !(item instanceof Shape) || item.kind !== "type")) throw new TypeError("invalid types");
 	const named = Object.entries(shapes).map(([key, value]) => {
 		if (!NAME_RE.test(key) || key.includes(".")) throw new TypeError("invalid shape name");
@@ -134,7 +135,7 @@ export function profile(name, { constructors = [], types = [], shapes = {}, slot
 		return [format, freeze(clone(options))];
 	});
 	for (const [key, limit] of Object.entries(budgets)) if (!Object.hasOwn(LIMITS, key) || !Number.isSafeInteger(limit) || limit < 1 || limit > LIMITS[key]) throw new TypeError("invalid profile budget");
-	return register(name, new ProfileDefinition({ name, constructors: freeze(constructors.map(item => CONSTRUCTORS.get(item))), types: freeze([...types]), shapes: freeze(named), slots: freeze([...slots]), constraints: freeze([...constraints]), derivations: freeze([...derivations]), codecs: freeze([...codecs]), requests: freeze(formats), budgets: freeze(clone(budgets)) }));
+	return register(name, new ProfileDefinition({ name, constructors: freeze(constructors.map(item => NAME_BY_CONSTRUCTOR.get(item))), types: freeze([...types]), shapes: freeze(named), slots: freeze([...slots]), constraints: freeze([...constraints]), derivations: freeze([...derivations]), codecs: freeze([...codecs]), requests: freeze(formats), budgets: freeze(clone(budgets)) }));
 }
 
 /** Validate `value` against profile limits, mapping budget failures to `Profile.Exceeded`. */

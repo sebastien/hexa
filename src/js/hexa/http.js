@@ -55,7 +55,8 @@ function isScalar(value) {
 /** Check a request and resolve its URL and fetch options; a malformed request is the stage's contract failure. */
 function prepare(request, bases, defaults) {
 	const { method = "GET", path, api, query = {}, headers = {}, body } = isPlain(request) ? request : {};
-	const base = api == null ? bases[""] : bases[api];
+	if (api != null && typeof api !== "string") throw new Failure(Failure.Contract, Issue.Mismatch);
+	const base = bases[api ?? ""];
 	if (!METHODS.has(method) || typeof path !== "string" || !path.startsWith("/") || typeof base !== "string" || !isPlain(query) || !isPlain(headers)
 		|| Object.values(headers).some(value => typeof value !== "string") || Object.values(query).some(value => !(isScalar(value) || Array.isArray(value) && value.every(isScalar)))) {
 		throw new Failure(Failure.Contract, Issue.Mismatch);

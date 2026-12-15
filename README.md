@@ -40,12 +40,12 @@ From a checkout, run `bun run example` or
 `node examples/mortgage-people/run.js`; import its public API from
 `hexa/shapes.js`, `hexa/combinators.js` and `hexa/runtime.js`.
 
-To test or prepare a release from a checkout, install `uv` and run:
+To test or prepare a release from a checkout, install `uv`, Bun and Node, then run:
 
 ```sh
-make test
-make test-js       # JavaScript tests; requires Bun.
-make test-all      # Both bindings.
+make test          # Both bindings (also make test-all).
+make test-py       # Python only; requires uv.
+make test-js       # JavaScript only; requires Bun and Node.
 make test-release  # Build the source distribution and wheel.
 make release       # Test, build, and publish to PyPI.
 ```

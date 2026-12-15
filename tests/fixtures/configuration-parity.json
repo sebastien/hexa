@@ -1,0 +1,24 @@
+{
+	"malformed": [
+		{"$tuple": "ab"},
+		{"$either": {"a": 1, "b": 2}},
+		{"$refine": "$Int", "constraints": {}},
+		{"$derive": "$Text", "arguments": "ab"},
+		{"$": "DatePattern", "arguments": "x"},
+		{"$": []},
+		{"$profile": null},
+		{"$profile": {"name": "BadProfileShape", "shapes": ["xText"]}},
+		{"$profile": {"name": "BadProfileTypes", "types": null}},
+		{"$profile": {"name": "BadProfileRequests", "requests": []}},
+		{"$profile": {"name": "BadProfileBudgets", "budgets": []}},
+		{"$profile": {"name": "BadProfileConstructors", "constructors": {}}},
+		{"$codec": {"name": "BadCodecTable", "source": "$Text", "canonical": "$Text", "map": []}},
+		{"$codec": {"name": "BadCodecExamples", "source": "$Text", "canonical": "$Text", "map": {}, "examples": {}}}
+	],
+	"forbiddenPatterns": ["{Name:}", "{Name:DecimalText:}", "{Name:DecimalText:Other}"],
+	"selection": {
+		"request": {"z": 1, "a": 2, "selections": {"P": {"from": "People", "attributes": []}}, "relations": [{"type": "Membership", "participants": {}}]},
+		"paths": [["z"], ["a"], ["version"],
+			["relations", 0, "participants", "target"], ["relations", 0, "participants", "source"]]
+	}
+}

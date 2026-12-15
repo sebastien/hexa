@@ -62,7 +62,7 @@ Each client row exercises one rule:
 In `journal.json` the two requests ran in the `join`'s child strands `/Application`
 and `/Clients`, each as its strand's effect `seq` 0. The clients request happened to
 complete first (`index` 0); replay matches by `(strand, seq)`, so completion order
-does not matter ([spec-005](../spec-005-shape_pipelines_stages.md), Strands and replay
+does not matter ([spec-005](../docs/specs/spec-005-shape_pipelines_stages.md), Strands and replay
 matching).
 
 Driving the effectful stage by hand with `inert` checks what it yields without a

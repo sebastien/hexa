@@ -1,7 +1,7 @@
 /** Module: hexa.template — Checked derivations and fresh template expansion. */
 
 import { ABSENT, Failure, Gap, Issue, NAME_RE, clone, freeze, namespace, register, withReasons } from "./core.js";
-import { Captures, Shape, Slot, capture, captureKey, captureState, checkOutput, children, compatible, compileShape, errors, isCollectionSlot, mergeCaptures } from "./shape.js";
+import { Captures, Shape, Slot, Text, capture, captureKey, captureState, checkOutput, children, compatible, compileShape, either, errors, isCollectionSlot, mergeCaptures, nullable } from "./shape.js";
 
 // -----------------------------------------------------------------------------
 //
@@ -26,8 +26,9 @@ export class Transform {
 export function compileTemplate(value) {
 	if (value instanceof Shape || value instanceof Slot) return compileShape(value);
 	if (Array.isArray(value)) {
-		if (value.length === 1 && isCollectionSlot(compileShape(value[0]))) return new Shape("list", [new Shape("gather", [compileShape(value[0])])]);
-		return new Shape("tuple", value.map(compileTemplate));
+		const items = value.map(compileTemplate);
+		if (items.length === 1 && isCollectionSlot(items[0])) return new Shape("list", [new Shape("gather", items)]);
+		return new Shape("tuple", items);
 	}
 	if (value && Object.getPrototypeOf(value) === Object.prototype) return new Shape("struct", Object.entries(value).map(([key, child]) => [key.endsWith("?") ? key.slice(0, -1) : key, key.endsWith("?"), compileTemplate(child)]));
 	return compileShape(value);
@@ -120,7 +121,9 @@ export function expandTemplate(shape, captures, holes, path = [], quiet = false)
 }
 
 export function outputShape(template) {
-	if (["slot", "optional", "parsed"].includes(template.kind)) return template.kind === "parsed" ? compileShape(String) : template.args[0].shape;
+	if (["slot", "optional"].includes(template.kind)) return template.args[0].shape;
+	// A collection can be parsed as a whole or gathered item by item.
+	if (template.kind === "parsed") return template.args[0].shape.kind === "list" ? either(Text, [nullable(Text)]) : Text;
 	if (template.kind === "via") return template.args[1].source;
 	if (template.kind === "derive") return template.args[0].output;
 	if (["struct", "loose"].includes(template.kind)) return new Shape(template.kind, template.args.map(([key, optional, child]) => [key, optional || ["optional", "parsed"].includes(child.kind), outputShape(child)]));

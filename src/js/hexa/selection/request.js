@@ -69,7 +69,10 @@ function selectionValidate(options, value, catalog) {
 			if (!Array.isArray(aliases) || !aliases.length || aliases.some(item => typeof item !== "string")) { add(Issue.Mismatch, "relations", index, "participants", role); continue; }
 			for (const alias of aliases) {
 				if (!Object.hasOwn(result.selections, alias)) add(Issue.Missing, "relations", index, "participants", role);
-				else if (entitySets[result.selections[alias].from]?.type !== roles[role]) add(Issue.Mismatch, "relations", index, "participants", role);
+				else {
+					const source = result.selections[alias].from;
+					if (typeof source !== "string" || entitySets[source]?.type !== roles[role]) add(Issue.Mismatch, "relations", index, "participants", role);
+				}
 			}
 			normalised[role] = [...aliases];
 		}
@@ -111,7 +114,7 @@ function selectionCompile(options, value, catalog) {
 	value.relations.forEach((relation, index) => supply(relationTypes[relation.type], ["relations", index]));
 	// The catalog defines plan order, even when dependencies are discovered later.
 	const ordered = Object.keys(steps).filter(key => needed.has(key));
-	return { steps: ordered.map(step => ({ step })), allow: [...new Set(ordered.filter(key => steps[key].capability).map(key => steps[key].capability))], gaps };
+	return { steps: ordered.map(step => ({ step })), allow: [...new Set(ordered.filter(key => Object.hasOwn(steps[key], "capability")).map(key => steps[key].capability))], gaps };
 }
 
 // -----------------------------------------------------------------------------

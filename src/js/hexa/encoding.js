@@ -3,7 +3,7 @@
 import { LIMITS, NAMESPACES, REGISTRY, Failure, Issue, Profile, Runtime, clone, isMember, isPlain, jsonEqual, memberName, validateData } from "./core.js";
 import { codec } from "./codec.js";
 import { Effect } from "./instructions.js";
-import { CONSTRUCTOR_NAMES, ProfileDefinition, RequestFormat, admitData, permissionIssues, profile as declareProfile } from "./profile.js";
+import { CONSTRUCTOR_BY_NAME, ProfileDefinition, RequestFormat, admitData, permissionIssues, profile as declareProfile } from "./profile.js";
 import { Codec, Constraint, Shape, Slot, Tuple, compileShape, either, gather, optional, parsed, pattern, refine, rest, tolerant, via } from "./shape.js";
 import { STAGES } from "./stage.js";
 import { Transform, compileTemplate, derive } from "./template.js";
@@ -15,7 +15,8 @@ import { Transform, compileTemplate, derive } from "./template.js";
 // -----------------------------------------------------------------------------
 
 const OPERATOR_OPTIONS = { $: ["via", "optional", "arguments", "value", "stage"], $refine: ["constraints"], $derive: ["arguments"] };
-const UNARY = { $tolerant: tolerant, $gather: gather, $parsed: parsed, $rest: rest };
+const UNARY_OPERATORS = { $tolerant: tolerant, $gather: gather, $parsed: parsed, $rest: rest };
+const PROFILE_TERMS = ["types", "slots", "constraints", "derivations", "codecs"];
 
 // -----------------------------------------------------------------------------
 //
@@ -48,7 +49,7 @@ function encodeCodec(value) {
 function encodeProfile(value) {
 	const definition = { name: value.name };
 	if (value.constructors.length) definition.constructors = [...value.constructors];
-	for (const key of ["types", "slots", "constraints", "derivations", "codecs"]) {
+	for (const key of PROFILE_TERMS) {
 		if (value[key].length) definition[key] = value[key].map(item => "$" + (key === "types" ? item.args[0] : NAMESPACES.get(item)?.name ?? item.name));
 	}
 	if (value.shapes.length) definition.shapes = value.shapes.map(([name]) => "$" + name);
@@ -130,6 +131,7 @@ export function decode(value, profile = null, { registry = REGISTRY, ...limits }
 		}
 	} else validateData(value, { ...LIMITS, ...limits });
 	const resolve = name => {
+		if (typeof name !== "string") throw new Failure(Failure.Contract, Issue.Mismatch);
 		if (!registry.has(name)) throw new Failure(Failure.Contract, Runtime.MemberUnknown);
 		return registry.get(name);
 	};
@@ -150,45 +152,10 @@ export function decode(value, profile = null, { registry = REGISTRY, ...limits }
 		if (operators.length !== 1) throw new Failure(Failure.Contract, Issue.Unexpected);
 		const operator = operators[0], argument = item[operator];
 		if (Object.keys(item).some(key => key !== operator && !(OPERATOR_OPTIONS[operator] ?? []).includes(key))) throw new Failure(Failure.Contract, Issue.Unexpected);
-		if (operator === "$") {
-			let result = resolve(argument);
-			if (Object.hasOwn(item, "value") || Object.hasOwn(item, "stage")) {
-				const option = result === REGISTRY.get("Policy.Substitute") ? "value" : result === REGISTRY.get("Policy.Fallback") ? "stage" : null;
-				if (!option || !Object.hasOwn(item, option) || Object.keys(item).length !== 2) throw new Failure(Failure.Contract, Issue.Mismatch);
-				return result(option === "value" ? item.value : resolve(item.stage));
-			}
-			if (Object.hasOwn(item, "arguments")) {
-				if (typeof result !== "function" || !result.codecFamily || !Array.isArray(item.arguments)) throw new TypeError("expected codec family");
-				result = result(...item.arguments);
-			}
-			if (Object.hasOwn(item, "via")) result = via(result, isPlain(item.via) ? visit(item.via) : resolve(item.via));
-			if (item.optional) result = optional(result);
-			return result;
-		}
-		if (operator === "$codec") {
-			if (registry.has(argument.name)) {
-				const existing = resolve(argument.name);
-				if (!(existing instanceof Codec || typeof existing === "function" && existing.codecFamily) || !jsonEqual(encode(existing), item)) throw new Failure(Failure.Contract, Issue.Mismatch);
-				return existing;
-			}
-			if (!Object.hasOwn(argument, "map")) throw new Failure(Failure.Contract, Runtime.MemberUnknown);
-			return codec(argument.name, { source: visit(argument.source), canonical: visit(argument.canonical), map: argument.map, gaps: argument.gaps ?? {}, examples: argument.examples ?? [] });
-		}
-		if (operator === "$profile") {
-			if (registry.has(argument.name)) {
-				const existing = resolve(argument.name);
-				if (!(existing instanceof ProfileDefinition) || !jsonEqual(encode(existing), item)) throw new Failure(Failure.Contract, Issue.Mismatch);
-				return existing;
-			}
-			if (Object.keys(argument).some(key => !["name", "constructors", "types", "shapes", "slots", "constraints", "derivations", "codecs", "requests", "budgets"].includes(key))) throw new Failure(Failure.Contract, Issue.Unexpected);
-			const refs = Object.fromEntries(["types", "slots", "constraints", "derivations", "codecs"].map(key => [key, (argument[key] ?? []).map(visit)]));
-			return declareProfile(argument.name, {
-				...refs, constructors: (argument.constructors ?? []).map(name => CONSTRUCTOR_NAMES.get(name)),
-				shapes: Object.fromEntries((argument.shapes ?? []).map(name => [name.slice(1), resolve(name.slice(1))])),
-				requests: new Map(Object.entries(argument.requests ?? {}).map(([name, options]) => [resolve(name), options])),
-				budgets: argument.budgets ?? {},
-			});
-		}
+		if ((operator === "$codec" || operator === "$profile") && (!isPlain(argument) || typeof argument.name !== "string")) throw new Failure(Failure.Contract, Issue.Mismatch);
+		if (operator === "$") return visitReference(item);
+		if (operator === "$codec") return visitCodec(item);
+		if (operator === "$profile") return visitProfile(item);
 		if (["$tuple", "$either"].includes(operator)) return (operator === "$tuple" ? Tuple : either)(...argument.map(visit));
 		if (operator === "$loose") {
 			const shape = compileShape(visit(argument));
@@ -198,9 +165,64 @@ export function decode(value, profile = null, { registry = REGISTRY, ...limits }
 		if (operator === "$refine") return refine(visit(argument), ...item.constraints.map(visit));
 		if (operator === "$derive") return derive(visit(argument), ...item.arguments.map(visit));
 		if (operator === "$pattern") return pattern(argument, { registry });
-		if (!Object.hasOwn(UNARY, operator)) throw new Failure(Failure.Contract, Issue.Unexpected);
-		return UNARY[operator](visit(argument));
+		if (!Object.hasOwn(UNARY_OPERATORS, operator)) throw new Failure(Failure.Contract, Issue.Unexpected);
+		return UNARY_OPERATORS[operator](visit(argument));
 	}
+	function visitReference(item) {
+		let result = resolve(item.$);
+		if (Object.hasOwn(item, "value") || Object.hasOwn(item, "stage")) {
+			const option = result === REGISTRY.get("Policy.Substitute") ? "value" : result === REGISTRY.get("Policy.Fallback") ? "stage" : null;
+			if (!option || !Object.hasOwn(item, option) || Object.keys(item).length !== 2) throw new Failure(Failure.Contract, Issue.Mismatch);
+			return result(option === "value" ? item.value : resolve(item.stage));
+		}
+		if (Object.hasOwn(item, "arguments")) {
+			if (typeof result !== "function" || !result.codecFamily || !Array.isArray(item.arguments)) throw new TypeError("expected codec family");
+			result = result(...item.arguments);
+		}
+		if (Object.hasOwn(item, "via")) result = via(result, isPlain(item.via) ? visit(item.via) : resolve(item.via));
+		return item.optional ? optional(result) : result;
+	}
+
+	function visitCodec(item) {
+		const definition = item.$codec;
+		if (registry.has(definition.name)) {
+			const existing = resolve(definition.name);
+			if (!(existing instanceof Codec || typeof existing === "function" && existing.codecFamily) || !jsonEqual(encode(existing), item)) throw new Failure(Failure.Contract, Issue.Mismatch);
+			return existing;
+		}
+		if (!Object.hasOwn(definition, "map")) throw new Failure(Failure.Contract, Runtime.MemberUnknown);
+		if (!isPlain(definition.map) || !Object.hasOwn(definition, "source") || !Object.hasOwn(definition, "canonical")
+			|| Object.hasOwn(definition, "gaps") && !isPlain(definition.gaps)
+			|| Object.hasOwn(definition, "examples") && !Array.isArray(definition.examples)) throw new Failure(Failure.Contract, Issue.Mismatch);
+		return codec(definition.name, {
+			source: visit(definition.source), canonical: visit(definition.canonical),
+			map: definition.map, gaps: definition.gaps ?? {}, examples: definition.examples ?? [],
+		});
+	}
+
+	function visitProfile(item) {
+		const definition = item.$profile;
+		if (registry.has(definition.name)) {
+			const existing = resolve(definition.name);
+			if (!(existing instanceof ProfileDefinition) || !jsonEqual(encode(existing), item)) throw new Failure(Failure.Contract, Issue.Mismatch);
+			return existing;
+		}
+		if (Object.keys(definition).some(key => !["name", "constructors", "shapes", ...PROFILE_TERMS, "requests", "budgets"].includes(key))) throw new Failure(Failure.Contract, Issue.Unexpected);
+		if (["requests", "budgets"].some(key => Object.hasOwn(definition, key) && !isPlain(definition[key]))
+			|| Object.hasOwn(definition, "constructors") && !Array.isArray(definition.constructors)) throw new Failure(Failure.Contract, Issue.Mismatch);
+		for (const key of [...PROFILE_TERMS, "shapes"]) {
+			if (!Object.hasOwn(definition, key)) continue;
+			if (!Array.isArray(definition[key]) || definition[key].some(child => typeof child !== "string" || !child.startsWith("$"))) throw new Failure(Failure.Contract, Issue.Mismatch);
+		}
+		const refs = Object.fromEntries(PROFILE_TERMS.map(key => [key, (definition[key] ?? []).map(child => resolve(child.slice(1)))]));
+		return declareProfile(definition.name, {
+			...refs, constructors: (definition.constructors ?? []).map(name => CONSTRUCTOR_BY_NAME.get(name)),
+			shapes: Object.fromEntries((definition.shapes ?? []).map(name => [name.slice(1), resolve(name.slice(1))])),
+			requests: new Map(Object.entries(definition.requests ?? {}).map(([name, options]) => [resolve(name), options])),
+			budgets: definition.budgets ?? {},
+		});
+	}
+
 	try { return visit(value); }
 	catch (error) {
 		if (error instanceof Failure) throw error;

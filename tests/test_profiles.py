@@ -8,7 +8,7 @@ from hexa.combinators import pipe, plan, validate
 from hexa.runtime import run
 from hexa.shapes import (
 	DateOnly, DatePattern, DateTime, Failure, Int, Issue, Positive, Profile, SelectionRequest, Text,
-	capture, decode, describe, either, encode, loose, profile, refine, slots, transform,
+	capture, decode, describe, either, encode, loose, profile, refine, slot, slots, transform,
 )
 
 # -----------------------------------------------------------------------------
@@ -100,6 +100,19 @@ class ProfileTests(unittest.TestCase):
 		unknown, hidden = refused(self, "$ProfileTestNothing"), refused(self, "$ProfileTestHidden.Secret")
 		self.assertEqual((unknown.kind, unknown.code, unknown.issues), (hidden.kind, hidden.code, [{"code": Profile.Forbidden, "path": []}]))
 
+	def test_namespace_membership(self):
+		other = slot("ProfileTestMember.Other", Text)
+		self.assertNotIn(other.name, describe(Caller)["slots"])
+		self.assertIs(refused(self, encode(other)).code, Profile.Forbidden)
+		self.assertIs(decode(encode(other), profile("ExplicitOther", slots=[other])), other)
+
+	def test_registered_profile_json_equality(self):
+		encoded = encode(profile("NumericBudget", budgets={"maxDepth": 1}))
+		encoded["$profile"]["budgets"]["maxDepth"] = True
+		with self.assertRaises(Failure) as caught:
+			decode(encoded)
+		self.assertIs(caught.exception.code, Issue.Mismatch)
+
 	def test_budgets(self):
 		failure = refused(self, [[[[[[[[[["$Text"]]]]]]]]]])
 		self.assertEqual((failure.kind, failure.code), (Failure.Budget, Profile.Exceeded))
@@ -174,6 +187,20 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(result["request"]["relations"][0]["participants"], {"source": ["Home"], "target": ["People"]})
 		self.assertEqual(result["budgets"]["maxGaps"], 1000)
 		self.assertEqual(await self.prepare(request), result)
+
+	def test_catalog_order_and_dependencies(self):
+		steps = {"ClientsRetrieve": {"capability": "read", "requires": ["Middle"]},
+			"Middle": {"requires": ["Root"]}, "MortgageRetrieve": {"capability": ""}, "Root": {"capability": "read"}}
+		catalog = {**CATALOG, "steps": steps}
+		value = {"version": 1, "selections": {"People": {"from": "Clients", "attributes": ["GivenNames"]}}}
+		request = SelectionRequest.validate(SELECTION_OPTIONS, value, catalog)
+		compiled = SelectionRequest.compile(SELECTION_OPTIONS, request, catalog)
+		self.assertEqual(compiled["steps"], [{"step": name} for name in steps])
+		self.assertEqual(compiled["allow"], ["read", ""])
+		del steps["Root"]
+		with self.assertRaises(Failure) as caught:
+			SelectionRequest.compile(SELECTION_OPTIONS, request, catalog)
+		self.assertEqual((caught.exception.kind, caught.exception.code), (Failure.Defect, Issue.Missing))
 
 	async def test_reference_unselected(self):
 		result = await self.prepare({"version": 1, "selections": {"People": {"from": "Clients", "attributes": ["Household"]}}})

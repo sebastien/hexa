@@ -6,6 +6,7 @@ import { Any, Bool, DateOnly, DatePattern, DateTime, Decimal, DecimalText, Failu
 import { Runtime } from "hexa/runtime.js";
 import { validateData } from "../../src/js/hexa/core.js";
 import { captureState } from "../../src/js/hexa/shape.js";
+import { compileTemplate, outputShape } from "../../src/js/hexa/template.js";
 
 const Fields = slots("JsShape", { Id: Int, Name: Text, Country: Text, Items: [Text], Date: refine(DateTime, DateOnly) });
 const key = slot => slot.symbol;
@@ -73,6 +74,39 @@ test("collection captures and two-way expansion", () => {
 	expect(() => capture([], [{ a: gather(Fields.Items), b: gather(Fields.Items) }])).toThrow(TypeError);
 });
 
+test("collection joins compare complete lists and nested rests accumulate", () => {
+	const items = Fields.Items;
+	for (const gathered of [[items], Tuple(rest(items))]) {
+		const shape = { whole: items, parts: gathered };
+		const joined = capture({ whole: ["a"], parts: ["a"] }, shape);
+		expect(evidence(joined, items).location).toBe("/whole");
+		for (const parts of [[], ["b"]]) {
+			expect(errors({ whole: ["a"], parts }, shape)).toEqual([{ code: Issue.CaptureConflict, path: ["parts"] }]);
+		}
+		expect(errors({ parts: ["a"], whole: [] }, { parts: gathered, whole: items })).toEqual([{ code: Issue.CaptureConflict, path: ["whole"] }]);
+	}
+	const rows = [Tuple(Int, rest(items), Int)];
+	const joined = capture([[1, "a", 2], [3, 4], [5, "b", "c", 6]], rows);
+	expect(joined[key(items)]).toEqual(["a", "b", "c"]);
+	expect(evidence(joined, items).location).toEqual(["/0/1", "/2/1", "/2/2"]);
+	expect(capture([], rows)[key(items)]).toEqual([]);
+	const retained = capture({ whole: ["x"], parts: ["a", 3, "b"] }, { whole: items, parts: [tolerant(gather(items))] });
+	expect(retained[key(items)]).toEqual(["x"]);
+	expect(evidence(retained, items).location).toBe("/whole");
+});
+
+test("nested singleton templates and parsed collection output contracts", () => {
+	expect(expand([[1, 2]], {})).toEqual([[[1, 2]], []]);
+	expect(expand([{ values: [] }], {})).toEqual([[{ values: [] }], []]);
+	const items = Fields.Items, table = codec("JsItemText", { source: Text, canonical: Text, map: { A: "a" } });
+	const template = { codes: parsed(items) }, output = outputShape(compileTemplate(template));
+	const [value, holes] = expand(template, capture(["a"], [via(items, table)]));
+	expect([value, holes]).toEqual([{ codes: ["JsItemText"] }, []]);
+	expect(errors(value, output)).toEqual([]);
+	expect(errors({ codes: "WholeList" }, output)).toEqual([]);
+	expect(errors({ codes: [1] }, output).length).toBeGreaterThan(0);
+});
+
 test("table codecs preserve original spelling and evidence", () => {
 	const country = codec("JsCountry", { source: Text, canonical: Text, map: { NZ: ["New Zealand", "Aotearoa"] }, gaps: { Unknown: "NotStated" } });
 	const captures = capture("Aotearoa", via(Fields.Country, country));
@@ -122,6 +156,14 @@ test("derivations validate signatures and declared gaps", () => {
 	expect(expand(derive(joined, "a", "b"), {})[0]).toBe("a/b");
 });
 
+test("transform redeclaration compares callbacks and JSON examples", () => {
+	const identity = value => value;
+	const declare = (fn, example) => transform("JsShapeIdentity", fn, { inputs: [Any], output: Any, examples: [{ input: [example], output: example }] });
+	expect(declare(identity, 1)).toBe(declare(identity, 1.0));
+	expect(() => declare(value => value, 1)).toThrow("Runtime.NameRedeclared");
+	expect(() => declare(identity, true)).toThrow("Runtime.NameRedeclared");
+});
+
 test("union attempts are transactional", () => {
 	const Union = slots("JsUnion", { First: Text, Second: Text });
 	const captures = capture({ a: "ok", b: 1 }, either({ a: Union.First, b: Text }, { a: Union.Second, b: Int }));
@@ -149,6 +191,11 @@ test("patterns and enclosing selector captures", () => {
 	expect(captures[key(Fields.Id)]).toBe(42);
 	expect(evidence(captures, Fields.Id).codec).toBe(integer.name);
 	expect(errors("Ada\n", pattern("Ada")).length).toBe(1);
+	const date = DatePattern("YYYY:MM:DD");
+	expect(capture("2026:09:15", pattern(`{Date:${date.name}}`)).Date).toBe("2026-09-15");
+	for (const source of ["{Name:}", "{Name:DecimalText:}", "{Name::ignored}"]) expect(() => pattern(source)).toThrow(TypeError);
+	expect(matches([], "*/{id:$JsShape.Id}")).toEqual([]);
+	for (const selector of ["*/{id:$JsShapeUnknown.Id}", "*/{id:$JsShape.Id:$extra}"]) expect(() => matches([], selector)).toThrow(TypeError);
 	const selected = matches({ parents: [{ id: 3, children: ["a", "b"] }] }, "parents/*/{id:$JsShape.Id}/children/*");
 	expect(selected.map(item => item.location)).toEqual(["/parents/0/children/0", "/parents/0/children/1"]);
 	expect(selected[0].captures[key(Fields.Id)]).toBe(3);
